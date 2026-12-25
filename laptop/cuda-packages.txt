@@ -1,0 +1,9 @@
+b04e5ca5b41f8b5629ce5f16930920e6af437f32c9777fcb67e0361f732b6f43 cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-13.2.86-archive.tar.xz
+174ad29ab90c9301bd25f32f935345e65f19fbb0f39c15788daae25b0e924892 cuda_crt/linux-x86_64/cuda_crt-linux-x86_64-13.2.86-archive.tar.xz
+029fc2a43904a2208a83dfd5834c4c343394d1117279f849863ae94208a88b8a libnvvm/linux-x86_64/libnvvm-linux-x86_64-13.2.86-archive.tar.xz
+d4650f4bc902fcc7d37635f83492bfddbf67fb535cbd2700a4568e0f70b8f806 libnvptxcompiler/linux-x86_64/libnvptxcompiler-linux-x86_64-13.2.86-archive.tar.xz
+d6be2b3546fa93e5dec9e3d118d31f9540d0b7af5319ee3c6726f202dfc5b5d4 cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-13.2.86-archive.tar.xz
+a14f52d5cc8a00a22bccd6c0ab6b1427c7dde7e8251adf321e768a7fc47bb2a5 cuda_cccl/linux-x86_64/cuda_cccl-linux-x86_64-13.2.86-archive.tar.xz
+2ae4563b6f49f29c65cd550146a7acc9b12633e11c2c9d748545ca7fc5cfcd74 libcublas/linux-x86_64/libcublas-linux-x86_64-13.4.1.3-archive.tar.xz
+7fdd258bcc5fbaf106ff55b583ec63c045717702a5afec8650fbfcb33a22a8df cuda_nvprune/linux-x86_64/cuda_nvprune-linux-x86_64-13.2.86-archive.tar.xz
+0731c5f0d119c1361ce6bccb246b22beab4c08b0efc1423cb41f5f9682f8828e cuda_cuobjdump/linux-x86_64/cuda_cuobjdump-linux-x86_64-13.2.86-archive.tar.xz

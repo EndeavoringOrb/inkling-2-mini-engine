@@ -1,0 +1,771 @@
+diff --git a/engine/src/inkling2/CMakeLists.txt b/engine/src/inkling2/CMakeLists.txt
+index 678a885..6e443ab 100644
+--- a/engine/src/inkling2/CMakeLists.txt
++++ b/engine/src/inkling2/CMakeLists.txt
+@@ -300,6 +300,13 @@ if(_ink_cpu_x86 AND NOT TARGET sk_tier_bench AND EXISTS "${_ink_engine_root}/tes
+   target_include_directories(sk_tier_bench PRIVATE ${_ink_engine_root}/src/quant)
+   target_link_libraries(sk_tier_bench PRIVATE strata_quant)
+ endif()
++# Whole-expert SF4 / MX8 row ranges (AVX2) against a double reference and the per-row kernels; --bench compares their speed (no GPU)
++if(EXISTS "${_ink_engine_root}/tests/core/ink_host_rows_test.cpp")
++  add_executable(ink_host_rows_test ${_ink_engine_root}/tests/core/ink_host_rows_test.cpp)
++  target_link_libraries(ink_host_rows_test PRIVATE strata_inkling_core)
++  add_test(NAME ink_host_rows_test COMMAND ink_host_rows_test)
++  set_tests_properties(ink_host_rows_test PROPERTIES SKIP_RETURN_CODE 77)
++endif()
+ if(EXISTS "${_ink_engine_root}/tests/core/ink_host_simd_bench.cpp")
+   add_executable(ink_host_simd_bench ${_ink_engine_root}/tests/core/ink_host_simd_bench.cpp)
+   target_link_libraries(ink_host_simd_bench PRIVATE strata_inkling_core)
+diff --git a/engine/src/inkling2/cuda/ink_cuda_backend.cu b/engine/src/inkling2/cuda/ink_cuda_backend.cu
+index cbec2f8..c244f98 100644
+--- a/engine/src/inkling2/cuda/ink_cuda_backend.cu
++++ b/engine/src/inkling2/cuda/ink_cuda_backend.cu
+@@ -574,7 +574,7 @@ public:
+         plan_in.max_slots = max_slots_;
+         plan_in.kv_offload_mode = kv_offload_mode;
+         plan_in.build_screen = (opts.enable_dspark && ((mf.m.dspark.present && strata::ink::df2_dspark_selected()) || strata::ink::df2_replaces_dspark(mf.path))) || strata::ink::ink_head_screen_wanted(gpu_id_);   // DFlash 2 (a sidecar) also needs the screen; PERF-STEP: the head screen needs the INT8 index of the unembedding
+-        plan_in.compact_gguf = mf.m.embed_host_tail && !(std::getenv("STRATA_INK_GGUF_CHUNK256") && std::getenv("STRATA_INK_GGUF_CHUNK256")[0] == '0');
++        plan_in.compact_gguf = mf.m.embed_host_tail && mf.kind == ModelSourceKind::Gguf && !(std::getenv("STRATA_INK_GGUF_CHUNK256") && std::getenv("STRATA_INK_GGUF_CHUNK256")[0] == '0');
+         plan_in.sm120 = &strata::ink::sm120_cfg(gpu_id_);
+         plan_in.c5060 = &strata::ink::ink_rtx5060ti_cfg(gpu_id_);
+         // RESIDENCY FIRST (strata/core/ink_draft_rule.hpp): DFlash 2 as the DEFAULT drafter is not loaded when its weights and rings would move the model from full residency to a hybrid
+@@ -799,6 +799,7 @@ public:
+         int chunk_try = plan_prefill_chunk(plan_in, plan, model_.all_sf4_vram, model_.ls_active, led_loaded);
+         for (;;) {
+             runner_ = std::make_unique<strata::ink::InkCudaRunner>(model_);
++            runner_->keep_chunk = !opts.chunk_auto;   // --chunk N: try it, halve only when it does not fit
+             runner_->use_cuda_graph = vf_graph_ok && !model_.ep2_active && !model_.ls_active;
+             if (const char* ng = std::getenv("STRATA_INK_NO_GRAPH"); ng && ng[0] == '1' && runner_->use_cuda_graph) {
+                 // diagnostic: launch every kernel of a step eagerly, as the layer-split / EP2 paths always do
+@@ -3079,4 +3080,13 @@ bool ink_cuda_compact_trunk_supported(int gpu_index) {
+     return major * 10 + minor >= 61;
+ }
+ 
++bool ink_cuda_small_card(int gpu_index) {
++    cudaDeviceProp p{};
++    if (cudaGetDeviceProperties(&p, gpu_index < 0 ? 0 : gpu_index) != cudaSuccess) {
++        cudaGetLastError();
++        return false;
++    }
++    return p.totalGlobalMem <= (13ull << 29);
++}
++
+ }  // namespace ink2
+diff --git a/engine/src/inkling2/cuda/ink_hybrid.cuh b/engine/src/inkling2/cuda/ink_hybrid.cuh
+index 94e0b9a..57e27f3 100644
+--- a/engine/src/inkling2/cuda/ink_hybrid.cuh
++++ b/engine/src/inkling2/cuda/ink_hybrid.cuh
+@@ -635,6 +635,34 @@ inline void eval_gguf_raw_batch_h(
+     }
+ }
+ 
++// SF4 / MX8 experts on an AVX2 CPU without AVX-512: whole row ranges for T tokens (ink_host_avx2.cpp). STRATA_INK_AVX2_ROWS=0 keeps the per-row path.
++inline bool fast_rows_on() noexcept {
++    static const bool on = [] {
++        const char* e = std::getenv("STRATA_INK_AVX2_ROWS");
++        return !(e && e[0] == '0') && host_avx2::available() && !host_use_avx512();
++    }();
++    return on;
++}
++inline bool fast_gate_up(const InkHostExpertMeta& em, const uint8_t* body, const float* const* xs, int T, int j0, int j1, float* const* act) noexcept {
++    static_assert(host_avx2::kRowsSf4 == FMT_SF4 && host_avx2::kRowsMx8 == FMT_MX8);
++    const bool sf4 = em.gu_code == FMT_SF4;
++    if ((!sf4 && em.gu_code != FMT_MX8) || !fast_rows_on()) return false;
++    float hdr[4] = {1.0f, 1.0f, 1.0f, 1.0f};
++    if (sf4) std::memcpy(hdr, body, 16);
++    const uint8_t* bp = body + (sf4 ? 16 : 0);
++    const uint8_t* bs = bp + (size_t)(2 * kInkInter) * (sf4 ? kInkHidden / 2 : kInkHidden);
++    return host_avx2::gate_up_rows(em.gu_code, bp, bs, hdr[0] / hdr[1], xs, T, kInkHidden, j0, j1, ue8m0_lut_h(), kInkSituBeta, kInkSituLb, act);
++}
++inline bool fast_down(const InkHostExpertMeta& em, const uint8_t* body, const float* const* act, int T, int r0, int r1, float* const* ys) noexcept {
++    const bool sf4 = em.dn_code == FMT_SF4;
++    if ((!sf4 && em.dn_code != FMT_MX8) || !fast_rows_on()) return false;
++    float hdr[4] = {1.0f, 1.0f, 1.0f, 1.0f};
++    if (sf4) std::memcpy(hdr, body, 16);
++    const uint8_t* bp = body + em.dn_off;
++    const uint8_t* bs = bp + (size_t)kInkHidden * (sf4 ? kInkInter / 2 : kInkInter);
++    return host_avx2::down_rows(em.dn_code, bp, bs, hdr[2] / hdr[3], act, T, kInkInter, r0, r1, ue8m0_lut_h(), ys);
++}
++
+ inline void eval_expert_f32_h(const InkHostExpertMeta& em, const float* x, float* y_out,
+                               const uint8_t* body_override = nullptr,
+                               void (*wait_down)(void*) = nullptr, void* wait_ctx = nullptr) noexcept {
+@@ -654,7 +682,10 @@ inline void eval_expert_f32_h(const InkHostExpertMeta& em, const float* x, float
+     float act[I];
+ 
+     // 1. Gate + Up + SITU(4.0, 25.0)
+-    if (em.gu_code == FMT_SF4) {
++    const float* xs1[1] = {x};
++    float* act1[1] = {act};
++    if (fast_gate_up(em, body, xs1, 1, 0, I, act1)) {
++    } else if (em.gu_code == FMT_SF4) {
+         float hdr[4];
+         std::memcpy(hdr, body, 16);
+         const float w_outer = hdr[0] / hdr[1];
+@@ -712,7 +743,10 @@ inline void eval_expert_f32_h(const InkHostExpertMeta& em, const float* x, float
+ 
+     // 2. Down projection [D, I] (overlaps gate+up+SITU compute with down NVMe read when wait_down is set!)
+     if (wait_down) wait_down(wait_ctx);
+-    if (em.dn_code == FMT_SF4) {
++    const float* actc[1] = {act};
++    float* ys1[1] = {y_out};
++    if (fast_down(em, body, actc, 1, 0, D, ys1)) {
++    } else if (em.dn_code == FMT_SF4) {
+         float hdr[4];
+         std::memcpy(hdr, body, 16);
+         const float w_outer = hdr[2] / hdr[3];
+@@ -791,7 +825,11 @@ inline void eval_expert_batch_f32_h(
+     float act[MAX_T][I];
+ 
+     // 1. Gate + Up + SITU(4.0, 25.0) — reuse each weight row across all T tokens in L1!
+-    if (em.gu_code == FMT_SF4) {
++    float* actp[MAX_T];
++    const float* actc[MAX_T];
++    for (int t = 0; t < T; ++t) actc[t] = actp[t] = act[t];
++    if (fast_gate_up(em, body, xs, T, 0, I, actp)) {
++    } else if (em.gu_code == FMT_SF4) {
+         float hdr[4];
+         std::memcpy(hdr, body, 16);
+         const float w_outer = hdr[0] / hdr[1];
+@@ -869,7 +907,8 @@ inline void eval_expert_batch_f32_h(
+ 
+     // 2. Down projection [D, I]
+     if (wait_down) wait_down(wait_ctx);
+-    if (em.dn_code == FMT_SF4) {
++    if (fast_down(em, body, actc, T, 0, D, ys)) {
++    } else if (em.dn_code == FMT_SF4) {
+         float hdr[4];
+         std::memcpy(hdr, body, 16);
+         const float w_outer = hdr[2] / hdr[3];
+@@ -1004,6 +1043,9 @@ inline void expert_phase1(const InkHostExpertMeta& em, const uint8_t* body, cons
+         }
+         return;
+     }
++    const float* xs1[1] = {x};
++    float* act1[1] = {act};
++    if (fast_gate_up(em, body, xs1, 1, j0, j1, act1)) return;
+     if (em.gu_code == FMT_SF4) {
+         float hdr[4];
+         std::memcpy(hdr, body, 16);
+@@ -1096,6 +1138,9 @@ inline void expert_phase2(const InkHostExpertMeta& em, const uint8_t* body, cons
+         }
+         return;
+     }
++    const float* actc[1] = {act};
++    float* ys1[1] = {y_out};
++    if (fast_down(em, body, actc, 1, r0, r1, ys1)) return;
+     if (em.dn_code == FMT_SF4) {
+         float hdr[4];
+         std::memcpy(hdr, body, 16);
+diff --git a/engine/src/inkling2/cuda/ink_runner.cuh b/engine/src/inkling2/cuda/ink_runner.cuh
+index be6b72e..78155bd 100644
+--- a/engine/src/inkling2/cuda/ink_runner.cuh
++++ b/engine/src/inkling2/cuda/ink_runner.cuh
+@@ -3247,6 +3247,8 @@ struct InkCudaRunner {
+                     iters, prof_ms[8] / iters, prof_ms[9] / iters, prof_ms[10] / iters, prof_ms[11] / iters, prof_ms[12] / iters, prof_ms[13] / iters);
+     }
+ 
++    bool keep_chunk = false;   // the chunk was asked for by name (--chunk): no cut by the free-memory thresholds below
++
+     static size_t kv_bytes_per_visit_pos(InkKvDtype dt) noexcept {
+         if (dt == InkKvDtype::FP16) return (size_t)kInkKVDim * 4u;
+         if (dt == InkKvDtype::K8V4) return (size_t)kInkKVDim + ((size_t)kInkKVDim / 2u) + (size_t)(2 * kInkKVHeads * 4);
+@@ -3412,7 +3414,7 @@ struct InkCudaRunner {
+             tree_cap = (max_slots <= 4 && vfree > (700ull << 20)) ? kInkMaxTree : 16;
+             max_batch = std::max(max_batch, tree_cap);
+             const auto& opt5060_r = ink_rtx5060ti_cfg(m.primary_gpu);
+-            if (!m.all_sf4_vram) {
++            if (!m.all_sf4_vram && !keep_chunk) {
+                 if (vfree < (2200ull << 20) && max_batch > 512) {
+                     max_batch = 512;
+                     swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + max_batch);
+diff --git a/engine/src/inkling2/ink_backend.h b/engine/src/inkling2/ink_backend.h
+index 6687e00..9025d4f 100644
+--- a/engine/src/inkling2/ink_backend.h
++++ b/engine/src/inkling2/ink_backend.h
+@@ -330,6 +330,7 @@ std::unique_ptr<InkBackend> make_cuda_backend();
+ bool ink_cuda_q8f_supported(int gpu_index);
+ // true when the GPU can run a compact GGUF trunk (Q8_ROW attention and unembed, host embedding): compute capability 6.1 or newer
+ bool ink_cuda_compact_trunk_supported(int gpu_index);
++bool ink_cuda_small_card(int gpu_index);   // 6.5 GiB of VRAM or less
+ #endif
+ #ifdef INKLING_ENABLE_EP_CUDA
+ std::unique_ptr<InkBackend> make_ep_cuda_backend();
+diff --git a/engine/src/inkling2/ink_host_avx2.cpp b/engine/src/inkling2/ink_host_avx2.cpp
+index bb42d53..3b7197d 100644
+--- a/engine/src/inkling2/ink_host_avx2.cpp
++++ b/engine/src/inkling2/ink_host_avx2.cpp
+@@ -505,6 +505,213 @@ bool dot_sk_pair_multi(const uint8_t* row, int fmt, int sb_bytes, const uint8_t*
+     return true;
+ }
+ 
++// ---- whole expert row ranges for SF4 (NVFP4) and MX8 (MXFP8) ----------------------------------------------------------------------
++// SF4: every weight is an integer -12 .. 12 (twice the E2M1 value). The activations become int16 with one scale per 8 values (error at most
++// 2^-16 of the largest of those 8), so a row is pshufb + pmaddwd instead of widening every weight to a float. The weight code sits in the HIGH
++// byte of its 16-bit lane (value * 256), which needs no sign extension; 8 products of 3072 * 32767 stay below 2^31.
++// MX8: the same float arithmetic in the same order as dot_mx8_row (bit-identical results), only the E4M3 decode is SIMD.
++namespace {
++
++constexpr int kMaxCols = 2304;
++
++struct alignas(32) Sf4X {
++    int16_t q[kMaxCols];         // 16 x values [4k + phase] for phase 0, then 16 for phase 1, 2, 3: 64 columns per group
++    float   s[kMaxCols / 8];     // one scale per 8 columns (already divided by 2 * 256)
++};
++
++inline void sf4_prep(const float* x, int cols, Sf4X& o) noexcept {
++    const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
++    for (int g = 0; g < cols / 64; ++g) {
++        alignas(32) int32_t t[64];
++        for (int k = 0; k < 8; ++k) {
++            const __m256 v = _mm256_loadu_ps(x + g * 64 + k * 8);
++            const __m256 a = _mm256_and_ps(v, absm);
++            __m128 m = _mm_max_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
++            m = _mm_max_ps(m, _mm_movehl_ps(m, m));
++            m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
++            const float mx = _mm_cvtss_f32(m);
++            const bool ok = mx > 1e-30f;
++            o.s[g * 8 + k] = ok ? mx * (1.0f / (32767.0f * 512.0f)) : 0.0f;
++            _mm256_store_si256(reinterpret_cast<__m256i*>(t + k * 8),
++                               _mm256_cvtps_epi32(_mm256_mul_ps(v, _mm256_set1_ps(ok ? 32767.0f / mx : 0.0f))));
++        }
++        int16_t* q = o.q + g * 64;
++        for (int k = 0; k < 16; ++k)
++            for (int ph = 0; ph < 4; ++ph) q[ph * 16 + k] = (int16_t)t[4 * k + ph];
++    }
++}
++
++// 8 E4M3 bytes -> floats through FP16 (same exponent width plus one, so every code is exact); the NaN code becomes 0 like the LUT
++inline __m256 e4m3_x8_fp16(__m128i b) noexcept {
++    const __m128i w    = _mm_cvtepi8_epi16(b);
++    const __m128i nan_ = _mm_cmpeq_epi16(_mm_and_si128(w, _mm_set1_epi16(0x7F)), _mm_set1_epi16(0x7F));
++    const __m128i h    = _mm_andnot_si128(nan_, _mm_and_si128(_mm_slli_epi16(w, 7), _mm_set1_epi16((short)0xBFFF)));
++    return _mm256_cvtph_ps(h);   // value / 256
++}
++
++template <int NT>
++inline void sf4_row_tile(const uint8_t* p, const uint8_t* sc, float w_outer, const Sf4X* const* xs, int cols, float* out) noexcept {
++    const __m256i lut = _mm256_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
++                                         0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
++    const __m256i m   = _mm256_set1_epi16(0x0F00);
++    const __m256i i0  = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
++    const __m256i i1  = _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7);
++    __m256 acc[NT][2];
++    for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = _mm256_setzero_ps();
++    for (int g = 0; g < cols / 64; g += 2) {
++        const __m256 s8 = e4m3_x8_fp16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(sc + g * 4)));
++        for (int h = 0; h < 2; ++h) {
++            const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + (g + h) * 32));
++            const __m256i w0  = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_slli_epi16(raw, 8), m));
++            const __m256i w1  = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_slli_epi16(raw, 4), m));
++            const __m256i w2  = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw, m));
++            const __m256i w3  = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw, 4), m));
++            const __m256 ws   = _mm256_permutevar8x32_ps(s8, h ? i1 : i0);
++            for (int t = 0; t < NT; ++t) {
++                const __m256i* q = reinterpret_cast<const __m256i*>(xs[t]->q + (g + h) * 64);
++                const __m256i a = _mm256_add_epi32(_mm256_madd_epi16(w0, q[0]), _mm256_madd_epi16(w1, q[1]));
++                const __m256i b = _mm256_add_epi32(_mm256_madd_epi16(w2, q[2]), _mm256_madd_epi16(w3, q[3]));
++                const __m256 f  = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(a, b)), _mm256_load_ps(xs[t]->s + (g + h) * 8));
++                acc[t][h] = _mm256_fmadd_ps(f, ws, acc[t][h]);
++            }
++        }
++    }
++    for (int t = 0; t < NT; ++t) out[t] = avx2_hsum_ps(_mm256_add_ps(acc[t][0], acc[t][1])) * 256.0f * w_outer;
++}
++
++template <int NT>
++inline void mx8_row_tile(const uint8_t* w, const uint8_t* sc, const float* const* xs, int cols, const float* u8_lut, float* out) noexcept {
++    __m256 vsum[NT];
++    for (int t = 0; t < NT; ++t) vsum[t] = _mm256_setzero_ps();
++    const __m256 k256 = _mm256_set1_ps(256.0f);
++    for (int b = 0; b < cols / 32; ++b) {
++        __m256 acc[NT];
++        for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
++        for (int k = 0; k < 32; k += 8) {
++            const __m256 wf = _mm256_mul_ps(e4m3_x8_fp16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + b * 32 + k))), k256);
++            for (int t = 0; t < NT; ++t) acc[t] = _mm256_fmadd_ps(wf, _mm256_loadu_ps(xs[t] + b * 32 + k), acc[t]);
++        }
++        const __m256 vs = _mm256_set1_ps(u8_lut[sc[b]]);
++        for (int t = 0; t < NT; ++t) vsum[t] = _mm256_fmadd_ps(acc[t], vs, vsum[t]);
++    }
++    for (int t = 0; t < NT; ++t) out[t] = avx2_hsum_ps(vsum[t]);
++}
++
++// one weight row against T activations, 4 at a time: out[t]
++struct RowsIn {
++    int fmt; const uint8_t* bp; const uint8_t* bs; float w_outer; int cols; const float* u8;
++    const Sf4X* q[16]; const float* x[16]; int T;
++};
++inline void row_eval(const RowsIn& in, int r, float* out) noexcept {
++    const bool sf4 = in.fmt == kRowsSf4;
++    const uint8_t* p = in.bp + (size_t)r * (sf4 ? in.cols / 2 : in.cols);
++    const uint8_t* s = in.bs + (size_t)r * (sf4 ? in.cols / 16 : in.cols / 32);
++    for (int t = 0; t < in.T; t += 4) {
++        const int n = in.T - t < 4 ? in.T - t : 4;
++        if (sf4) {
++            if (n == 1)      sf4_row_tile<1>(p, s, in.w_outer, in.q + t, in.cols, out + t);
++            else if (n == 2) sf4_row_tile<2>(p, s, in.w_outer, in.q + t, in.cols, out + t);
++            else if (n == 3) sf4_row_tile<3>(p, s, in.w_outer, in.q + t, in.cols, out + t);
++            else             sf4_row_tile<4>(p, s, in.w_outer, in.q + t, in.cols, out + t);
++        } else {
++            if (n == 1)      mx8_row_tile<1>(p, s, in.x + t, in.cols, in.u8, out + t);
++            else if (n == 2) mx8_row_tile<2>(p, s, in.x + t, in.cols, in.u8, out + t);
++            else if (n == 3) mx8_row_tile<3>(p, s, in.x + t, in.cols, in.u8, out + t);
++            else             mx8_row_tile<4>(p, s, in.x + t, in.cols, in.u8, out + t);
++        }
++    }
++}
++
++// exp and tanh after Cephes expf / tanhf (about 1 to 2 ulp)
++inline __m256 exp_ps(__m256 x) noexcept {
++    x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.0f)), _mm256_set1_ps(88.0f));
++    const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
++    __m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375f), x);
++    r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.12194440e-4f), r);
++    __m256 y = _mm256_set1_ps(1.9875691500e-4f);
++    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.3981999507e-3f));
++    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(8.3334519073e-3f));
++    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(4.1665795894e-2f));
++    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.6666665459e-1f));
++    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(5.0000001201e-1f));
++    const __m256 r2 = _mm256_mul_ps(r, r);
++    y = _mm256_add_ps(_mm256_fmadd_ps(y, r2, r), _mm256_set1_ps(1.0f));
++    return _mm256_mul_ps(y, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23)));
++}
++
++inline __m256 tanh_ps(__m256 x) noexcept {
++    const __m256 signm = _mm256_set1_ps(-0.0f);
++    const __m256 a = _mm256_andnot_ps(signm, x), one = _mm256_set1_ps(1.0f);
++    const __m256 z = _mm256_mul_ps(x, x);
++    __m256 p = _mm256_set1_ps(-5.70498872745e-3f);
++    p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(2.06390887954e-2f));
++    p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(-5.37397155531e-2f));
++    p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(1.33314422036e-1f));
++    p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(-3.33332819422e-1f));
++    const __m256 small_ = _mm256_fmadd_ps(_mm256_mul_ps(p, z), x, x);
++    const __m256 e = exp_ps(_mm256_add_ps(a, a));
++    const __m256 big = _mm256_or_ps(_mm256_sub_ps(one, _mm256_div_ps(_mm256_set1_ps(2.0f), _mm256_add_ps(e, one))), _mm256_and_ps(signm, x));
++    return _mm256_blendv_ps(big, small_, _mm256_cmp_ps(a, _mm256_set1_ps(0.625f), _CMP_LT_OQ));
++}
++
++inline __m256 situ_ps(__m256 g, __m256 u, float beta, float lb) noexcept {
++    const __m256 one = _mm256_set1_ps(1.0f), vb = _mm256_set1_ps(beta), vl = _mm256_set1_ps(lb);
++    const __m256 sig = _mm256_div_ps(one, _mm256_add_ps(one, exp_ps(_mm256_xor_ps(g, _mm256_set1_ps(-0.0f)))));
++    const __m256 a = _mm256_mul_ps(_mm256_mul_ps(vb, tanh_ps(_mm256_div_ps(g, vb))), sig);
++    return _mm256_mul_ps(a, _mm256_mul_ps(vl, tanh_ps(_mm256_div_ps(u, vl))));
++}
++
++inline bool rows_setup(RowsIn& in, Sf4X* q, int fmt, const uint8_t* bp, const uint8_t* bs, float w_outer, const float* const* xs, int T, int cols,
++                       const float* u8_lut) noexcept {
++    if (T < 1 || T > 16 || cols > kMaxCols || cols % 128 != 0 || (fmt != kRowsSf4 && fmt != kRowsMx8)) return false;
++    in.fmt = fmt; in.bp = bp; in.bs = bs; in.w_outer = w_outer; in.cols = cols; in.u8 = u8_lut; in.T = T;
++    for (int t = 0; t < T; ++t) {
++        in.x[t] = xs[t];
++        in.q[t] = q + t;
++        if (fmt == kRowsSf4) sf4_prep(xs[t], cols, q[t]);
++    }
++    return true;
++}
++
++}  // namespace
++
++bool gate_up_rows(int fmt, const uint8_t* bp, const uint8_t* bs, float w_outer, const float* const* xs, int T, int cols, int j0, int j1,
++                  const float* u8_lut, float beta, float lb, float* const* act) noexcept {
++    Sf4X q[16];
++    RowsIn in;
++    if (!rows_setup(in, q, fmt, bp, bs, w_outer, xs, T, cols, u8_lut)) return false;
++    for (int j = j0; j < j1; j += 8) {
++        const int n = j1 - j < 8 ? j1 - j : 8;
++        alignas(32) float g[16][8] = {}, u[16][8] = {};
++        for (int k = 0; k < n; ++k) {
++            float o[16];
++            row_eval(in, 2 * (j + k), o);
++            for (int t = 0; t < T; ++t) g[t][k] = o[t];
++            row_eval(in, 2 * (j + k) + 1, o);
++            for (int t = 0; t < T; ++t) u[t][k] = o[t];
++        }
++        for (int t = 0; t < T; ++t) {
++            alignas(32) float a[8];
++            _mm256_store_ps(a, situ_ps(_mm256_load_ps(g[t]), _mm256_load_ps(u[t]), beta, lb));
++            std::memcpy(act[t] + j, a, (size_t)n * sizeof(float));
++        }
++    }
++    return true;
++}
++
++bool down_rows(int fmt, const uint8_t* bp, const uint8_t* bs, float w_outer, const float* const* act, int T, int cols, int r0, int r1,
++               const float* u8_lut, float* const* ys) noexcept {
++    Sf4X q[16];
++    RowsIn in;
++    if (!rows_setup(in, q, fmt, bp, bs, w_outer, act, T, cols, u8_lut)) return false;
++    for (int r = r0; r < r1; ++r) {
++        float o[16];
++        row_eval(in, r, o);
++        for (int t = 0; t < T; ++t) ys[t][r] = o[t];
++    }
++    return true;
++}
++
+ #else
+ 
+ bool dot_sk_row_multi(const uint8_t*, int, int, int, const uint8_t* const*, int, float*) noexcept { return false; }
+@@ -514,6 +721,8 @@ float dot_mx8_row(const uint8_t*, const uint8_t*, const float*, int, const float
+ void dot_sf4_row_multi(const uint8_t*, const uint8_t*, float, const float* const*, int, int, const float*, float*) noexcept {}
+ void dot_mx8_row_multi(const uint8_t*, const uint8_t*, const float* const*, int, int, const float*, float*) noexcept {}
+ float dot_sk_sub64(const uint8_t*, int, int, const int8_t*, float, float, float, const int8_t (*)[5]) noexcept { return 0.0f; }
++bool gate_up_rows(int, const uint8_t*, const uint8_t*, float, const float* const*, int, int, int, int, const float*, float, float, float* const*) noexcept { return false; }
++bool down_rows(int, const uint8_t*, const uint8_t*, float, const float* const*, int, int, int, int, const float*, float* const*) noexcept { return false; }
+ 
+ #endif
+ 
+diff --git a/engine/src/inkling2/ink_host_avx2.h b/engine/src/inkling2/ink_host_avx2.h
+index cd7efbe..44d8566 100644
+--- a/engine/src/inkling2/ink_host_avx2.h
++++ b/engine/src/inkling2/ink_host_avx2.h
+@@ -36,4 +36,15 @@ bool dot_sk_row_multi(const uint8_t* row, int fmt, int sb_bytes, int n_sb, const
+ // row 2r+1 (activation blocks 0..17 again); out0[t], out1[t] receive the two sums.
+ bool dot_sk_pair_multi(const uint8_t* row, int fmt, int sb_bytes, const uint8_t* const* xq, int T, float* out0, float* out1) noexcept;
+ 
++// Row ranges of one SF4 / MX8 expert for T (1..16) tokens; false = not handled (the caller uses the per-row path).
++//   gate_up_rows: rows 2j (gate) and 2j+1 (up) for j in [j0, j1), then act[t][j] = beta*tanh(g/beta)*sigmoid(g) * lb*tanh(u/lb), all SIMD.
++//   down_rows:    ys[t][r] for r in [r0, r1).
++// A row's result does not depend on the range or on T. SF4 uses int16 activations (one scale per 8 values), so it differs from dot_sf4_row by
++// rounding only; the MX8 dot products are bit-identical to dot_mx8_row.
++constexpr int kRowsSf4 = 15, kRowsMx8 = 16;   // = FMT_SF4, FMT_MX8
++bool gate_up_rows(int fmt, const uint8_t* bp, const uint8_t* bs, float w_outer, const float* const* xs, int T, int cols, int j0, int j1,
++                  const float* u8_lut, float beta, float lb, float* const* act) noexcept;
++bool down_rows(int fmt, const uint8_t* bp, const uint8_t* bs, float w_outer, const float* const* act, int T, int cols, int r0, int r1,
++               const float* u8_lut, float* const* ys) noexcept;
++
+ }  // namespace strata::ink::host_avx2
+diff --git a/engine/src/inkling2/ink_main.cpp b/engine/src/inkling2/ink_main.cpp
+index c4c7804..14f01ec 100644
+--- a/engine/src/inkling2/ink_main.cpp
++++ b/engine/src/inkling2/ink_main.cpp
+@@ -1353,6 +1353,8 @@ int main(int argc, char** argv) {
+     // One CUDA GPU (sm_61 or newer: the Q8_ROW kernels): a GSQ-RCO file may compact its trunk (the loader decides per file; STRATA_INK_GGUF_COMPACT=0 / 1 overrides)
+     if (!cfg.force_cpu && cfg.bopts.gpus == 1 && cfg.bopts.layer_split.empty() && ink2::ink_cuda_compact_trunk_supported(cfg.bopts.gpu_index)) {
+         ink2::gguf_detail::compact_trunk_allowed() = true;
++        ink2::st_embed_host_allowed() = true;
++        ink2::st_embed_host_small_card() = ink2::ink_cuda_small_card(cfg.bopts.gpu_index);
+     }
+ #endif
+ #if defined(INKLING_ENABLE_HIP) && !defined(INKLING_ENABLE_CUDA)
+diff --git a/engine/src/inkling2/ink_safetensors_loader.h b/engine/src/inkling2/ink_safetensors_loader.h
+index 1c5bf6b..428ff92 100644
+--- a/engine/src/inkling2/ink_safetensors_loader.h
++++ b/engine/src/inkling2/ink_safetensors_loader.h
+@@ -6,6 +6,7 @@
+ #include <algorithm>
+ #include <cstdint>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
+ #include <fstream>
+@@ -25,6 +26,22 @@
+ 
+ namespace ink2 {
+ 
++// Set by the CUDA front end (ink_main.cpp) for one small card (6.5 GiB or less) before the model is opened: keep the embedding of an official safetensors
++// folder in mapped host RAM. STRATA_INK_ST_EMBED_HOST=0 / 1 forces it off / on for that front end; every other front end leaves it off.
++inline bool& st_embed_host_allowed() {
++    static bool v = false;
++    return v;
++}
++inline bool& st_embed_host_small_card() {
++    static bool v = false;
++    return v;
++}
++inline bool st_embed_host_wanted() {
++    const char* e = std::getenv("STRATA_INK_ST_EMBED_HOST");
++    if (!st_embed_host_allowed()) return false;
++    return (e && *e) ? e[0] != '0' : st_embed_host_small_card();
++}
++
+ namespace detail {
+ 
+ inline bool read_file_text(const std::string& p, std::string& out) {
+@@ -357,9 +374,15 @@ struct SafetensorsAdapter {
+             }
+         }
+ 
++        // Small-card trunk: the embedding is the LAST tensor of the trunk and the CUDA loader keeps it in mapped host RAM (883 MiB less VRAM, same values).
++        // mtp.safetensors (606 MiB) would be uploaded with the trunk although the DSpark drafter only runs when it is asked for, so it is read only then.
++        const bool embed_tail = st_embed_host_wanted() && by_name.count("model.llm.embed.weight") != 0;
++        const char* drafter_env = std::getenv("STRATA_INK_DRAFTER");
++        const bool skip_mtp = embed_tail && explicit_dspark.empty() && !(drafter_env && std::string(drafter_env) == "dspark");
++
+         // 3. Optional mtp.safetensors (DSpark)
+         std::string mtp_path = explicit_dspark;
+-        if (mtp_path.empty()) {
++        if (mtp_path.empty() && !skip_mtp) {
+             fs::path auto_mtp = fs::path(base_dir) / "mtp.safetensors";
+             if (fs::is_regular_file(auto_mtp, ec)) mtp_path = auto_mtp.string();
+         }
+@@ -374,18 +397,19 @@ struct SafetensorsAdapter {
+             has_mtp = !mtp_shard.st.tensors.empty();
+         }
+ 
++        m.embed_host_tail = embed_tail && !has_mtp;   // with a drafter behind the trunk the embedding is not the last tensor: everything stays on the card
++
+         // 4. Build virtual Section 1 layout (dense trunk + DSpark tensors)
+         sec1_items.clear();
+         sec1_total_bytes = 0;
+         auto align64 = [](uint64_t x) -> uint64_t { return (x + 63ull) & ~63ull; };
+ 
+-        for (const auto& kv : by_name) {
+-            const std::string& name = kv.first;
+-            if (detail::st_is_expert_tensor(name) || detail::st_is_vision_tensor(name)) continue;
+-            if (name.rfind("model.llm.", 0) != 0) continue;
+-            const auto& st_t = *kv.second.second;
++        auto add_trunk = [&](const std::string& name, const std::pair<size_t, const strata::image::StTensor*>& where) {
++            if (detail::st_is_expert_tensor(name) || detail::st_is_vision_tensor(name)) return;
++            if (name.rfind("model.llm.", 0) != 0) return;
++            const auto& st_t = *where.second;
+             const int wfmt = detail::st_dtype_to_wfmt(st_t.dtype);
+-            if (wfmt < 0) continue;
++            if (wfmt < 0) return;
+ 
+             uint64_t off = align64(sec1_total_bytes);
+             uint64_t sz  = st_t.end - st_t.begin;
+@@ -398,8 +422,16 @@ struct SafetensorsAdapter {
+             ti.off = off;
+             ti.bytes = dst_bytes;
+             m.trunk[name] = std::move(ti);
+-            sec1_items.push_back({name, false, kv.second.first, &st_t, off, sz, widen ? wfmt : 0});
++            sec1_items.push_back({name, false, where.first, &st_t, off, sz, widen ? wfmt : 0});
+             sec1_total_bytes = off + dst_bytes;
++        };
++        for (const auto& kv : by_name) {
++            if (m.embed_host_tail && kv.first == "model.llm.embed.weight") continue;
++            add_trunk(kv.first, kv.second);
++        }
++        if (m.embed_host_tail) {
++            const auto& e = *by_name.find("model.llm.embed.weight");
++            add_trunk(e.first, e.second);
+         }
+ 
+         if (has_mtp) {
+diff --git a/engine/tests/core/ink_host_rows_test.cpp b/engine/tests/core/ink_host_rows_test.cpp
+new file mode 100644
+index 0000000..521efe5
+--- /dev/null
++++ b/engine/tests/core/ink_host_rows_test.cpp
+@@ -0,0 +1,169 @@
++// ink_host_rows_test: gate_up_rows / down_rows (whole SF4 / MX8 expert row ranges, AVX2) against a double reference and against the per-row kernels.
++//   ink_host_rows_test                      correctness (exit 77 without AVX2)
++//   ink_host_rows_test --bench [threads] [experts per thread] [rounds]   per-row (A) and row-range (B) kernels interleaved A, B, A, B ... on cold experts
++#include "ink_host_avx2.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <string>
++#include <thread>
++#include <vector>
++
++using namespace strata::ink;
++namespace {
++constexpr int D = 2304, I = 1152;
++constexpr float kBeta = 4.0f, kLb = 25.0f;
++float E4[256], U8[256];
++int fails = 0;
++#define CHECK(c, ...) do { if (!(c)) { if (++fails < 20) { std::printf("FAIL line %d: ", __LINE__); std::printf(__VA_ARGS__); std::printf("\n"); } } } while (0)
++
++void luts() {
++    for (int c = 0; c < 256; ++c) {
++        const int e = (c >> 3) & 15, m = c & 7;
++        const float v = (e == 15 && m == 7) ? 0.0f : e == 0 ? m / 512.0f : (1.0f + m * 0.125f) * std::ldexp(1.0f, e - 7);
++        E4[c] = (c >> 7) ? -v : v;
++        U8[c] = c == 255 ? 0.0f : std::ldexp(1.0f, c - 127);
++    }
++}
++struct Expert { int fmt; std::vector<uint8_t> b; size_t gus, dn, dns; };
++size_t wb(int fmt, size_t rows, int cols) { return rows * (fmt == 15 ? cols / 2 : cols); }
++size_t sb(int fmt, size_t rows, int cols) { return rows * (fmt == 15 ? cols / 16 : cols / 32); }
++Expert make(int fmt, std::mt19937& r) {
++    Expert e{fmt, {}, wb(fmt, 2 * I, D), 0, 0};
++    e.dn = e.gus + sb(fmt, 2 * I, D);
++    e.dns = e.dn + wb(fmt, D, I);
++    e.b.resize(e.dns + sb(fmt, D, I));
++    for (size_t i = 0; i + 4 <= e.b.size(); i += 4) { const uint32_t v = r(); std::memcpy(&e.b[i], &v, 4); }
++    auto scales = [&](size_t a, size_t n) { for (size_t i = 0; i < n; ++i) e.b[a + i] = (uint8_t)(fmt == 15 ? 0x50 + r() % 32 : 112 + r() % 8); };
++    scales(e.gus, sb(fmt, 2 * I, D));
++    scales(e.dns, sb(fmt, D, I));
++    return e;
++}
++void ref_row(int fmt, const uint8_t* p, const uint8_t* s, double w_outer, const float* x, int cols, double& v, double& tol) {
++    // tol: the proven bound. SF4: each x is rounded to half a step of 1/32767 of the largest |x| among its 8 neighbours; both: float32 summation.
++    static const double E2[16] = {0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6};
++    double mag = 0, quant = 0, mx = 0;
++    v = 0;
++    for (int i = 0; i < cols; ++i) {
++        const double w = fmt == 15 ? E2[(i & 1) ? p[i / 2] >> 4 : p[i / 2] & 15] * E4[s[i / 16]] * w_outer : (double)E4[p[i]] * U8[s[i / 32]];
++        if (i % 8 == 0) { mx = 0; for (int k = 0; k < 8; ++k) mx = std::max(mx, (double)std::fabs(x[i + k])); }
++        v += w * x[i]; mag += std::fabs(w * x[i]); quant += std::fabs(w) * mx * (0.5 / 32767.0);
++    }
++    tol = (fmt == 15 ? 1.01 * quant : 0.0) + 2e-6 * mag;
++}
++double situ(double g, double u) { return kBeta * std::tanh(g / kBeta) / (1 + std::exp(-g)) * kLb * std::tanh(u / kLb); }
++void old_expert(const Expert& e, const float* x, float wo, float* act, float* y) {
++    const uint8_t* b = e.b.data();
++    const int f = e.fmt;
++    auto row = [&](const uint8_t* bp, const uint8_t* bs, int r, int cols, const float* v) {
++        return f == 15 ? host_avx2::dot_sf4_row(bp + wb(f, r, cols), bs + sb(f, r, cols), wo, v, cols, E4)
++                       : host_avx2::dot_mx8_row(bp + wb(f, r, cols), bs + sb(f, r, cols), v, cols, E4, U8);
++    };
++    for (int j = 0; j < I; ++j) {
++        const float g = row(b, b + e.gus, 2 * j, D, x), u = row(b, b + e.gus, 2 * j + 1, D, x);
++        act[j] = (kBeta * std::tanh(g / kBeta) * (1.0f / (1.0f + std::exp(-g)))) * (kLb * std::tanh(u / kLb));
++    }
++    for (int r = 0; r < D; ++r) y[r] = row(b + e.dn, b + e.dns, r, I, act);
++}
++void new_expert(const Expert& e, const float* const* x, int T, float wo, float* const* act, float* const* y) {
++    const uint8_t* b = e.b.data();
++    host_avx2::gate_up_rows(e.fmt, b, b + e.gus, wo, x, T, D, 0, I, U8, kBeta, kLb, act);
++    host_avx2::down_rows(e.fmt, b + e.dn, b + e.dns, wo, act, T, I, 0, D, U8, y);
++}
++
++int bench(int nt, int ne, int rounds) {
++    for (int f : {15, 16}) {
++        std::vector<std::vector<Expert>> ex(nt);
++        for (int t = 0; t < nt; ++t) { std::mt19937 r(t + 1); for (int i = 0; i < ne; ++i) ex[t].push_back(make(f, r)); }
++        std::vector<float> x(D);
++        std::mt19937 r(9); std::normal_distribution<float> n;
++        for (auto& v : x) v = n(r);
++        std::vector<double> ms[2];
++        for (int k = 0; k < rounds * 2; ++k) {
++            const auto t0 = std::chrono::steady_clock::now();
++            std::vector<std::thread> th;
++            for (int t = 0; t < nt; ++t) th.emplace_back([&, t] {
++                std::vector<float> act(I), y(D);
++                const float* xs[1] = {x.data()}; float* a[1] = {act.data()}; float* ys[1] = {y.data()};
++                for (auto& e : ex[t]) if (k & 1) new_expert(e, xs, 1, 0.01f, a, ys); else old_expert(e, x.data(), 0.01f, act.data(), y.data());
++            });
++            for (auto& t : th) t.join();
++            ms[k & 1].push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / (nt * ne));
++        }
++        for (auto& m : ms) std::sort(m.begin(), m.end());
++        const double a = ms[0][rounds / 2], b = ms[1][rounds / 2], mb = ex[0][0].b.size() / 1e6;
++        std::printf("%s: per-row %.4f ms/expert (%.1f GB/s), row-range %.4f ms/expert (%.1f GB/s), median ratio %.2fx, %d threads\n",
++                    f == 15 ? "SF4" : "MX8", a, mb / a, b, mb / b, a / b, nt);
++    }
++    return 0;
++}
++}  // namespace
++
++int main(int argc, char** argv) {
++    luts();
++    if (!host_avx2::available()) { std::printf("no AVX2: skipped\n"); return 77; }
++    if (argc > 1 && std::string(argv[1]) == "--bench")
++        return bench(argc > 2 ? std::atoi(argv[2]) : 4, argc > 3 ? std::atoi(argv[3]) : 16, argc > 4 ? std::atoi(argv[4]) : 15);
++    std::mt19937 r(1234);
++    std::normal_distribution<float> n;
++    double worst_rel = 0, worst_act = 0;
++    for (int f : {15, 16}) for (int kind = 0; kind < 4; ++kind) {
++        const Expert e = make(f, r);
++        const float wo = f == 15 ? 0.013f : 1.0f;
++        constexpr int T = 7;
++        std::vector<std::vector<float>> x(T, std::vector<float>(D)), act(T, std::vector<float>(I)), y(T, std::vector<float>(D)), y1 = y, a1 = act;
++        for (int t = 0; t < T; ++t) for (int i = 0; i < D; ++i) {
++            x[t][i] = n(r) * (f == 15 ? 1.0f : 0.02f);
++            if (kind == 1 && i % 331 == 0) x[t][i] *= 1000.0f;      // a few huge activations
++            if (kind == 2) x[t][i] = 0.0f;                          // all zero
++            if (kind == 3 && i % 3) x[t][i] = 0.0f;                 // sparse
++        }
++        const float* xs[T]; float* as[T]; float* ys[T];
++        for (int t = 0; t < T; ++t) { xs[t] = x[t].data(); as[t] = act[t].data(); ys[t] = y[t].data(); }
++        new_expert(e, xs, T, wo, as, ys);
++        const uint8_t* b = e.b.data();
++        for (int t = 0; t < T; ++t) {
++            for (int j = 0; j < I; ++j) {
++                double g, u, mg, mu;
++                ref_row(f, b + wb(f, 2 * j, D), b + e.gus + sb(f, 2 * j, D), wo, x[t].data(), D, g, mg);
++                ref_row(f, b + wb(f, 2 * j + 1, D), b + e.gus + sb(f, 2 * j + 1, D), wo, x[t].data(), D, u, mu);
++                // d act <= ~|lb tanh(u/lb)| * dg + 4 * du, plus float rounding of the activation itself
++                const double want = situ(g, u), tol = 1.1 * std::min(25.0, std::fabs(u) + mu) * mg + 4.0 * mu + 2e-6 * std::fabs(want) + 1e-7;
++                worst_act = std::max(worst_act, std::fabs(act[t][j] - want) / tol);
++                CHECK(std::fabs(act[t][j] - want) <= tol, "fmt %d kind %d t %d act %d: %.9g vs %.9g", f, kind, t, j, act[t][j], want);
++            }
++            for (int q = 0; q < D; ++q) {
++                double v, m;
++                ref_row(f, b + e.dn + wb(f, q, I), b + e.dns + sb(f, q, I), wo, act[t].data(), I, v, m);
++                worst_rel = std::max(worst_rel, m > 0 ? std::fabs(y[t][q] - v) / m : 0.0);
++                CHECK(std::fabs(y[t][q] - v) <= m + 1e-30, "fmt %d kind %d t %d row %d: %.9g vs %.9g", f, kind, t, q, y[t][q], v);
++                if (f == 16) {
++                    const float o = host_avx2::dot_mx8_row(b + e.dn + wb(f, q, I), b + e.dns + sb(f, q, I), act[t].data(), I, E4, U8);
++                    CHECK(std::memcmp(&o, &y[t][q], 4) == 0, "MX8 row %d not bit-identical: %.9g vs %.9g", q, y[t][q], o);
++                }
++            }
++            // T = 1 and split ranges give the same bits as the T = 7 whole-range call
++            const float* x1[1] = {x[t].data()}; float* ap[1] = {a1[t].data()}; float* yp[1] = {y1[t].data()};
++            for (int j = 0; j < I; j += 104) host_avx2::gate_up_rows(f, b, b + e.gus, wo, x1, 1, D, j, std::min(I, j + 104), U8, kBeta, kLb, ap);
++            for (int q = 0; q < D; q += 200) host_avx2::down_rows(f, b + e.dn, b + e.dns, wo, ap, 1, I, q, std::min(D, q + 200), U8, yp);
++            CHECK(std::memcmp(ap[0], act[t].data(), I * 4) == 0 && std::memcmp(yp[0], y[t].data(), D * 4) == 0, "fmt %d kind %d t %d: range/T dependent", f, kind, t);
++        }
++    }
++    // every E4M3 code through the MX8 decode, one at a time
++    for (int c = 0; c < 256; ++c) {
++        std::vector<uint8_t> w(D * I, 0), s(D * (I / 32), 127);
++        std::vector<float> a(I, 0.0f), o(D);
++        w[5] = (uint8_t)c; a[5] = 1.0f;
++        const float* ap[1] = {a.data()}; float* op[1] = {o.data()};
++        host_avx2::down_rows(16, w.data(), s.data(), 1.0f, ap, 1, I, 0, 1, U8, op);
++        CHECK(o[0] == E4[c], "E4M3 code %d: %.9g vs %.9g", c, o[0], E4[c]);
++    }
++    std::printf("ink_host_rows_test: %s (worst error over bound: down %.2g, activation %.2g)\n", fails ? "FAILED" : "PASS", worst_rel, worst_act);
++    return fails ? 1 : 0;
++}
+diff --git a/engine/tests/core/ink_st_embed_tail_test.cpp b/engine/tests/core/ink_st_embed_tail_test.cpp
+new file mode 100644
+index 0000000..25b2cc7
+--- /dev/null
++++ b/engine/tests/core/ink_st_embed_tail_test.cpp
+@@ -0,0 +1,41 @@
++// ink_st_embed_tail_test <folder of the official safetensors model>: the small-card trunk layout (embedding last, mtp.safetensors left out)
++// holds exactly the same tensor bytes as the normal layout.  Without an argument the test is skipped (77).
++#include "ink_manifest.h"
++
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++
++int main(int argc, char** argv) {
++    if (argc < 2) { std::printf("no model folder given: skipped\n"); return 77; }
++    using namespace ink2;
++    InkManifest m[2];
++    std::vector<uint8_t> sec[2];
++    for (int k = 0; k < 2; ++k) {
++        st_embed_host_allowed() = st_embed_host_small_card() = (k == 1);
++        SafetensorsAdapter ld;
++        std::vector<int> dir;
++        std::vector<uint16_t> order;
++        std::string err;
++        if (!ld.open_into<InkManifest, TInfo>(argv[1], m[k], dir, order, err) || !ld.read_section1(sec[k], err)) {
++            std::printf("FAIL open: %s\n", err.c_str());
++            return 1;
++        }
++        std::printf("%s: trunk section %.1f MiB, %zu tensors, %zu drafter tensors, embed_host_tail %d\n", k ? "small card" : "normal", sec[k].size() / 1048576.0,
++                    m[k].trunk.size(), m[k].dspark_tensors.size(), (int)m[k].embed_host_tail);
++    }
++    if (m[0].embed_host_tail || !m[1].embed_host_tail || m[0].trunk.size() != m[1].trunk.size() || !m[1].dspark_tensors.empty()) { std::printf("FAIL flags\n"); return 1; }
++    for (const auto& kv : m[0].trunk) {
++        const auto it = m[1].trunk.find(kv.first);
++        if (it == m[1].trunk.end() || it->second.bytes != kv.second.bytes || it->second.fmt != kv.second.fmt || it->second.shape != kv.second.shape ||
++            std::memcmp(sec[0].data() + kv.second.off, sec[1].data() + it->second.off, (size_t)kv.second.bytes) != 0) {
++            std::printf("FAIL tensor %s differs\n", kv.first.c_str());
++            return 1;
++        }
++    }
++    const auto& e = m[1].trunk.at("model.llm.embed.weight");
++    if (e.off + e.bytes != sec[1].size()) { std::printf("FAIL the embedding is not the last tensor\n"); return 1; }
++    std::printf("PASS: on the card %.1f MiB instead of %.1f MiB\n", e.off / 1048576.0, sec[0].size() / 1048576.0);
++    return 0;
++}
