@@ -588,6 +588,38 @@ class SandboxTest(Workspace):
         self.assertIn(str((home / ".ssh").resolve()), cfg["filesystem"]["denyRead"])
         self.assertIn(str((home / ".inkling-term").resolve()), cfg["filesystem"]["denyRead"])
         self.assertIn(str((home / ".gitconfig").resolve()), cfg["filesystem"]["denyWrite"])
+        self.assertNotIn("allowAllUnixSockets", cfg["network"])
+        cfg_unix = build_settings(sub, home=home, allow_all_unix_sockets=True)
+        self.assertTrue(cfg_unix["network"]["allowAllUnixSockets"])
+
+    def test_seccomp_nested_userns_falls_back_with_warning(self):
+        fake = self.root.parent / "fake-srt"
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        fake.chmod(0o755)
+        err = "apply-seccomp: write /proc/self/setgroups (nested userns is capability-restricted; caller must provide CAP_SYS_ADMIN): Permission denied"
+        calls = []
+
+        def fake_probe(exe, path, root):
+            cfg = json.loads(path.read_text())
+            calls.append(cfg["network"].get("allowAllUnixSockets", False))
+            return (0, "") if cfg["network"].get("allowAllUnixSockets") else (1, err)
+
+        with mock.patch.object(SrtSandbox, "_probe", side_effect=fake_probe):
+            sb = SrtSandbox.create(self.root, exe=str(fake))
+        self.addCleanup(sb.close)
+        self.assertEqual(calls, [False, True])
+        self.assertIsNotNone(sb.warning)
+        self.assertIn("allowAllUnixSockets", sb.warning)
+        self.assertTrue(json.loads(sb.settings_path.read_text())["network"]["allowAllUnixSockets"])
+
+    def test_seccomp_fallback_failure_fails_closed(self):
+        fake = self.root.parent / "fake-srt"
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        fake.chmod(0o755)
+        err = "apply-seccomp: write /proc/self/setgroups (nested userns is capability-restricted): Permission denied"
+        with mock.patch.object(SrtSandbox, "_probe", return_value=(1, err)):
+            with self.assertRaisesRegex(SandboxError, "allowAllUnixSockets"):
+                SrtSandbox.create(self.root, exe=str(fake))
 
     def test_command_env_scrubs_secrets_and_disables_optional_locks(self):
         env = command_env({"PATH": "/usr/bin", "GH_TOKEN": "x", "INKLING_API_KEY": "y", "SSH_AUTH_SOCK": "/tmp/s"})

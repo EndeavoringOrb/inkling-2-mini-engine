@@ -1,4 +1,4 @@
-"""Settings, launcher and benchmark of the laptop kit. Standard library only; started by setup.sh, launch.sh and bench.sh."""
+"""Settings, launcher and benchmark of the laptop kit. Standard library only; started by ../setup.sh, launch.sh and bench.sh."""
 from __future__ import annotations
 
 import argparse

@@ -486,6 +486,8 @@ def main(argv: list[str] | None = None) -> int:
         term.notice(f"resumed {len(old)} messages" if old else "no earlier session of this project; starting a new one")
     if cut := instructions_cut(root):
         term.notice(f"{cut} is long: the model gets only its first 6000 characters")
+    if sandbox is not None and sandbox.warning:
+        term.notice(sandbox.warning)
     try:
         return converse(a, agent, term, log_path)
     finally:

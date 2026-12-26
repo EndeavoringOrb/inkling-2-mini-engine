@@ -12,7 +12,7 @@ runs on it. Everything stays on your computer.
 Needs about 18 GiB of free RAM, the NVIDIA driver 580 or newer, 8 GiB of disk and the model folder.
 
 ```bash
-laptop/setup.sh /path/to/Inkling-2-Mini    # once
+./setup.sh /path/to/Inkling-2-Mini         # once (or again with no args to update)
 laptop/bench.sh                            # once: finds the fastest settings
 laptop/launch.sh                           # the server
 cd ~/project && /path/to/laptop/agent.sh   # in a second terminal
@@ -23,7 +23,7 @@ More in [laptop/README.md](laptop/README.md).
 ## Any Linux computer with an NVIDIA card
 
 ```bash
-./setup.sh                                 # once: installs the default srt sandbox
+./setup.sh --sandbox-only                  # once: installs the default srt sandbox
 ARCH=sm_86 tools/build_linux.sh            # sm_52, sm_75, sm_89, ...; CUDA=0 for the CPU only
 ./inkling --serve --model /path/to/Inkling-2-Mini --kv-cache ~/.cache/inkling
 python3 -m harness.term -C ~/project
@@ -47,7 +47,8 @@ workspace and temp dir, sensitive credential paths denied, and a read-only `.git
 `git push`, and other `.git` writes are blocked). Edits and sandboxed commands run without approval prompts; pass `--ask` to keep prompts or
 `--no-sandbox` to run directly on the host (where edits and commands ask first: `y`, `n`, `a`, `p`, or say what to do instead).
 
-Run `./setup.sh` once to install `srt` and its Linux prerequisites (`bubblewrap`, `socat`, `ripgrep`). It is safe to re-run.
+Run `./setup.sh` (safe to re-run) to install `srt` and its Linux prerequisites (`bubblewrap`, `socat`, `ripgrep`); pass a model folder to also
+build/update the laptop engines, or re-run with no arguments later to rebuild using the saved model folder.
 `@path` or `@path:10-60` attaches a file or an image. `/help` lists the commands and `--help` the options.
 
 ## Tests

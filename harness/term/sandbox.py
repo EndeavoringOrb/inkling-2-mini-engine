@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -68,7 +69,7 @@ def find_git_dirs(root: Path) -> list[Path]:
     return found
 
 
-def build_settings(root: Path, home: Path | None = None) -> dict[str, Any]:
+def build_settings(root: Path, home: Path | None = None, *, allow_all_unix_sockets: bool = False) -> dict[str, Any]:
     """Build an `srt` config: no internet, read-only `.git`, writes limited to workspace and temp dir."""
     ws = root.resolve()
     user_home = (home or Path.home()).resolve()
@@ -81,18 +82,21 @@ def build_settings(root: Path, home: Path | None = None) -> dict[str, Any]:
 
     deny_read = [str(user_home / p) for p in _DENY_READ_HOME]
     deny_write = [str(p) for p in find_git_dirs(ws)]
-    # Ensure `<ws>/.git` stays read-only even if created later? Only include existing or explicit root/.git.
     ws_git = str(ws / ".git")
     if ws_git not in deny_write:
         deny_write.insert(0, ws_git)
     deny_write.extend(str(user_home / p) for p in _DENY_WRITE_HOME)
 
+    network: dict[str, Any] = {
+        "allowedDomains": [],
+        "deniedDomains": [],
+        "allowLocalBinding": False,
+    }
+    if allow_all_unix_sockets:
+        network["allowAllUnixSockets"] = True
+
     return {
-        "network": {
-            "allowedDomains": [],
-            "deniedDomains": [],
-            "allowLocalBinding": False,
-        },
+        "network": network,
         "filesystem": {
             "denyRead": deny_read,
             "allowRead": [],
@@ -112,16 +116,42 @@ def command_env(base: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def _nested_userns_seccomp_error(output: str) -> bool:
+    low = output.lower()
+    return "apply-seccomp" in low and ("setgroups" in low or "nested userns" in low)
+
+
+def _write_settings(path: Path, cfg: dict[str, Any]) -> None:
+    path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    os.chmod(path, 0o600)
+
+
 class SrtSandbox:
     """Manages an `srt` settings file for one terminal-agent session."""
 
-    def __init__(self, root: Path, exe: str, settings_path: Path) -> None:
+    def __init__(self, root: Path, exe: str, settings_path: Path, *, warning: str | None = None) -> None:
         self.root = root.resolve()
         self.exe = exe
         self.settings_path = settings_path
+        self.warning = warning
+
+    @staticmethod
+    def _probe(exe: str, settings_path: Path, root: Path) -> tuple[int, str]:
+        try:
+            proc = subprocess.run(
+                [exe, "--settings", str(settings_path), "-c", "true"],
+                cwd=root,
+                env=command_env(),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            return proc.returncode, (proc.stderr or proc.stdout or "").strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return 1, str(exc)
 
     @classmethod
-    def create(cls, root: Path, *, exe: str | None = None, home: Path | None = None) -> "SrtSandbox":
+    def create(cls, root: Path, *, exe: str | None = None, home: Path | None = None, probe: bool = True) -> "SrtSandbox":
         resolved = exe or shutil.which("srt")
         if not resolved:
             raise SandboxError(
@@ -129,24 +159,44 @@ class SrtSandbox:
                 "Run `./setup.sh` (or `npm install -g @anthropic-ai/sandbox-runtime`), "
                 "or pass `--no-sandbox` to run without a sandbox."
             )
-        if os.name == "posix" and os.uname().sysname == "Linux":
+        is_linux = os.name == "posix" and os.uname().sysname == "Linux"
+        if is_linux:
             missing = [tool for tool in ("bwrap", "socat") if not shutil.which(tool)]
             if missing:
                 raise SandboxError(
                     f"Missing sandbox prerequisite(s): {', '.join(missing)}.\n"
                     "Run `./setup.sh` to install them, or pass `--no-sandbox` to run without a sandbox."
                 )
-        cfg = build_settings(root, home=home)
         fd, name = tempfile.mkstemp(prefix="inkling-srt-", suffix=".json")
+        os.close(fd)
         path = Path(name)
+        warning: str | None = None
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(cfg, fh, indent=2)
-            os.chmod(path, 0o600)
+            _write_settings(path, build_settings(root, home=home))
+            if probe and is_linux:
+                rc, out = cls._probe(resolved, path, root.resolve())
+                if rc != 0:
+                    if _nested_userns_seccomp_error(out):
+                        _write_settings(path, build_settings(root, home=home, allow_all_unix_sockets=True))
+                        rc2, out2 = cls._probe(resolved, path, root.resolve())
+                        if rc2 != 0:
+                            raise SandboxError(
+                                f"`srt` sandbox failed even with allowAllUnixSockets=true: {out2}\n"
+                                "Pass `--no-sandbox` to run without a sandbox."
+                            )
+                        warning = (
+                            "srt: nested userns blocked apply-seccomp; using allowAllUnixSockets=true "
+                            "(no internet and read-only .git remain active, Unix sockets are not seccomp-filtered)."
+                        )
+                    else:
+                        raise SandboxError(
+                            f"`srt` sandbox probe failed: {out}\n"
+                            "Pass `--no-sandbox` to run without a sandbox."
+                        )
         except Exception:
             path.unlink(missing_ok=True)
             raise
-        return cls(root, resolved, path)
+        return cls(root, resolved, path, warning=warning)
 
     def argv(self, command: str) -> list[str]:
         return [self.exe, "--settings", str(self.settings_path), "-c", command]
