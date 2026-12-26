@@ -14,6 +14,7 @@ from typing import Any
 from .agent import Agent, Settings, instructions_cut, past_of
 from .ahead import Ahead, settled
 from .client import Client, Reply, ServerError
+from .sandbox import SandboxError, SrtSandbox
 from .tools import IMAGES, SCHEMAS, Decision, Past, Request, Result, ToolError, Tools, image_part, matches_prefix, suggest_prefix
 
 try:
@@ -51,9 +52,10 @@ LIVE_LINES = 40
 
 
 class Terminal:
-    def __init__(self, color: bool, show_thinking: bool, auto_edits: bool = False) -> None:
+    def __init__(self, color: bool, show_thinking: bool, auto_edits: bool = False, auto_commands: bool = False) -> None:
         self.color, self.show_thinking = color, show_thinking
         self.auto_edits = auto_edits
+        self.auto_commands = auto_commands
         self.commands: set[str] = set()
         self.prefixes: list[str] = []
         self._live = [0, ""]  # lines shown of the running command, unfinished line
@@ -100,7 +102,7 @@ class Terminal:
     def tool_start(self, name: str, args: str) -> None:
         try:
             a = json.loads(args or "{}")
-            brief = " ".join(str(a[k]) for k in ("pattern", "path", "glob") if a.get(k)) if isinstance(a, dict) else ""
+            brief = " ".join(str(a[k]) for k in ("pattern", "path", "glob", "command") if a.get(k)) if isinstance(a, dict) else ""
         except ValueError:
             brief = "(unreadable arguments)"
         self.out(self.paint("36", f"> {safe(name)} {safe(brief)[:160]}".replace("\n", " ")))
@@ -139,12 +141,20 @@ class Terminal:
 
     # ---- approval ----
     def approve(self, req: Request) -> Decision:
+        if req.kind == "edit" and self.auto_edits:
+            self.out(self.paint("2", safe(req.title)))
+            for line in safe(req.body).split("\n"):
+                code = {"+": "32", "-": "31", "@": "36"}.get(line[:1], "0")
+                self.out("  " + self.paint(code, line))
+            return Decision(True)
+        if req.kind == "command" and self.auto_commands:
+            return Decision(True)
         self.out(self.paint("1", safe(req.title)))
         for line in safe(req.body).split("\n"):
             code = {"+": "32", "-": "31", "@": "36"}.get(line[:1], "0") if req.kind == "edit" else "1;33"
             self.out("  " + self.paint(code, line))
         known = req.body in self.commands or any(matches_prefix(req.body, p) for p in self.prefixes)
-        if self.auto_edits if req.kind == "edit" else known:
+        if known:
             self.out(self.paint("2", "  (allowed earlier in this session)"))
             return Decision(True)
         prefix = suggest_prefix(req.body) if req.kind == "command" else None
@@ -416,7 +426,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--effort", default="low", choices=["none", "low", "medium", "high"], help="thinking level (default %(default)s)")
     p.add_argument("--temperature", type=float, default=0.2)
     p.add_argument("--max-steps", type=int, default=40, help="model calls per task before it stops (default %(default)s)")
-    p.add_argument("--auto-edits", action="store_true", help="apply edits without asking (commands still ask)")
+    p.add_argument("--auto-edits", action="store_true", help="apply edits without asking (commands still ask when unsandboxed)")
+    p.add_argument("--no-sandbox", action="store_true", help="disable the default srt sandbox and ask before edits and commands")
+    p.add_argument("--ask", action="store_true", help="ask before edits and commands even inside the sandbox")
     p.add_argument("--show-thinking", action="store_true")
     p.add_argument("--resume", action="store_true", help="go on with the last session of this project")
     p.add_argument("--no-log", action="store_true", help="do not keep the session on disk")
@@ -440,21 +452,33 @@ def main(argv: list[str] | None = None) -> int:
         p.error(str(exc))
     if os.name == "nt":
         os.system("")  # turns on colour codes in the Windows console
-    term = Terminal(sys.stdout.isatty() and "NO_COLOR" not in os.environ, a.show_thinking, a.auto_edits)
+    sandbox: SrtSandbox | None = None
+    if not a.no_sandbox:
+        try:
+            sandbox = SrtSandbox.create(root)
+        except SandboxError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+    auto = sandbox is not None and not a.ask
+    term = Terminal(sys.stdout.isatty() and "NO_COLOR" not in os.environ, a.show_thinking, a.auto_edits or auto, auto)
     try:
         client.models()
     except ServerError as exc:
+        if sandbox is not None:
+            sandbox.close()
         print(exc, file=sys.stderr)
         return 2
     context = a.context or client.info.context or 32768
     if context < a.max_tokens + 4096:
+        if sandbox is not None:
+            sandbox.close()
         p.error(f"the context ({context}) must be at least --max-tokens + 4096")
     old, past, entries = load_log(a.log_dir, root) if a.resume else ([], [], [])
     write, log_path = (lambda entry: None, None) if a.no_log else open_log(a.log_dir, root)
     for entry in entries:
         write(entry)
     term.prefixes += a.allow
-    tools = Tools(root, term.approve)
+    tools = Tools(root, term.approve, sandbox=sandbox)
     tools.live = term.live
     settings = Settings(context, *compact, a.max_tokens, a.temperature, a.effort, a.max_steps)
     agent = Agent(client, tools, term, settings, write, old, past, ahead=Ahead(client, SCHEMAS, not a.no_read_ahead))
@@ -494,7 +518,8 @@ def converse(a: argparse.Namespace, agent: Agent, term: Terminal, log_path: Path
     settings = agent.settings
     setup_readline(agent.tools.root)
     typing = Typing(agent)
-    term.out(f"{agent.tools.root} with {agent.client.base_url}, context {settings.context} tokens. /help shows the commands." + (f" Session file: {log_path}" if log_path else ""))
+    mode = "sandbox on (no internet, read-only .git)" if agent.tools.sandbox is not None else "SANDBOX OFF"
+    term.out(f"{agent.tools.root} with {agent.client.base_url}, context {settings.context} tokens, {mode}. /help shows the commands." + (f" Session file: {log_path}" if log_path else ""))
     undone = ""
     while True:
         try:

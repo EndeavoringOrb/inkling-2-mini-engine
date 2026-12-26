@@ -52,8 +52,10 @@ class Settings:
     max_steps: int = 40
 
 
-def system_prompt(root: Path) -> str:
+def system_prompt(root: Path, sandbox: bool = False) -> str:
     text = f"{SYSTEM}\nSystem: {platform.system()}, commands run in {'bash' if os.name == 'posix' else 'cmd.exe'}."
+    if sandbox:
+        text += "\nCommands run in a sandbox with no internet access and a read-only .git directory (git status and git diff work; git commit, git push, and writes to .git are blocked)."
     for name in ("AGENTS.md", "CLAUDE.md"):
         path = root / name
         if path.is_file() and not path.is_symlink():
@@ -114,7 +116,7 @@ class Agent:
         self.messages, self._counted, self.turns = [], [], 0
         self.past.clear()
         self.log({"t": time.time(), "new": True})
-        self._add({"role": "system", "content": system_prompt(self.tools.root)}, keep=False)
+        self._add({"role": "system", "content": system_prompt(self.tools.root, sandbox=self.tools.sandbox is not None)}, keep=False)
 
     def _add(self, message: dict[str, Any], full: str | None = None, keep: bool = True) -> None:
         """full: the whole text, if the message has a shortened one. keep: whether it belongs to what was really said."""

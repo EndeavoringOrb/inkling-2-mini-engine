@@ -54,10 +54,23 @@ def set_arg(args: list[str], flag: str, value: str | None) -> list[str]:
     return out if value is None else out + [flag, value]
 
 
+def total_gib() -> float | None:
+    try:
+        line = next(x for x in Path("/proc/meminfo").read_text().splitlines() if x.startswith("MemTotal"))
+        return int(line.split()[1]) / 1048576
+    except (OSError, StopIteration):
+        return None
+
+
 def own_args(model: Path, home: Path) -> list[str]:
     cores = os.cpu_count() or 8
-    return ["--model", str(model), "--ctx", str(CONTEXT), "--chunk", "1024", "--host-experts", "1", "--host-head", "1", "--half-window", "1",
-            "--threads", str(min(8, max(4, cores // 2))), "--kv-cache", str(home / "kv-cache"), "--kv-cache-gb", "10"]
+    # Leave --chunk 0 and --host-head unset so the engine chooses them from free VRAM.
+    args = ["--model", str(model), "--ctx", str(CONTEXT), "--chunk", "0", "--host-experts", "1", "--half-window", "1",
+            "--threads", str(min(12, max(4, cores // 2))), "--kv-cache", str(home / "kv-cache"), "--kv-cache-gb", "10"]
+    ram = total_gib()
+    if ram is not None and ram >= 22:
+        args.append("--pin-experts")
+    return args
 
 
 def configure(home: Path, model: Path) -> None:
@@ -250,7 +263,7 @@ def own_sweep(home: Path, say, log: Path, prompt: int, gen: int) -> None:
         if best is None or seconds < 0.97 * best[0]:
             best = (seconds, args)
 
-    stages = [("--threads", [str(n) for n in (4, 6, 8, 12) if n <= cores]), ("--host-tokens", ["1", "3", "6"]), ("--chunk", ["512", "1024"])]
+    stages = [("--threads", [str(n) for n in (4, 6, 8, 12) if n <= cores]), ("--host-tokens", ["1", "3", "6"]), ("--host-head", ["0", "1"]), ("--chunk", ["0", "1024", "2048"])]
     for flag, values in stages:
         start = best[1] if best else base
         for value in values:
@@ -259,7 +272,7 @@ def own_sweep(home: Path, say, log: Path, prompt: int, gen: int) -> None:
             say("  no setting worked, so the rest of the sweep is skipped")
             return
     ram = available_gib()
-    if ram is not None and ram > 21:
+    if ram is not None and ram > 19:
         attempt([*best[1], "--pin-experts"], "--pin-experts")
     write_private(home / "engine.json", json.dumps({**saved, "args": best[1]}, indent=2) + "\n")
 

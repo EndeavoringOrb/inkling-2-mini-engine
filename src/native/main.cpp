@@ -232,7 +232,7 @@ int main(int argc, char** argv) {
         argc = kept;
         argv[argc] = nullptr;
         // With the GPU, threads copy experts and encode images. If they also compute experts, one per physical core is best.
-        const int default_threads = !gpu.enabled ? 12 : gpu.host_experts > 0 ? std::clamp(int(std::thread::hardware_concurrency()) / 2, 4, 8) : 4;
+        const int default_threads = !gpu.enabled ? 12 : gpu.host_experts != 0 ? std::clamp(int(std::thread::hardware_concurrency()) / 2, 4, 8) : 4;
         if (argc >= 2 && std::string(argv[1]) == "--check-gpu") {
             return check_gpu(argc >= 3 ? argv[2] : "model", argc >= 4 ? std::stoi(argv[3]) : 24, argc >= 5 ? std::stoi(argv[4]) : 8, default_threads);
         }
@@ -732,7 +732,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         std::cerr << "Usage: inkling.exe [--serve] [--host 127.0.0.1] [--port 9931] [--model model] [--threads N] [--kv-cache DIR] [--kv-cache-gb 20] [--no-draft]\n"
-                  << "       GPU builds: [--ctx 262144] [--chunk 512] [--vram-reserve MB] [--cpu] [--host-experts 0|1] [--host-tokens N] [--host-head 0|1]\n"
+                  << "       GPU builds: [--ctx 262144] [--chunk N (0=auto)] [--vram-reserve MB] [--cpu] [--host-experts 0|1] [--host-tokens N] [--host-head 0|1]\n"
                   << "                   [--half-window 0|1] [--pin-experts] | --check-gpu MODEL_DIR [TOKENS [SAMPLES]]\n"
                   << "       inkling.exe --prompt TEXT [--max-tokens 64] | --self-test | --test-tokenizer TOKENIZER.JSON | --score-ref CKPT REF.JSON\n";
         return 2;

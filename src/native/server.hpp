@@ -786,7 +786,7 @@ class HttpServer {
                 if (start >= end) return start;
                 std::vector<float> prefill_feats;
                 if (mtp_) prefill_feats.resize(size_t(end - start) * MTP_NUM_TARGET_LAYERS * HIDDEN_SIZE);
-                const int pass = model_.on_gpu() ? gpu_config.chunk : 4 * CPU_CHUNK;
+                const int pass = model_.on_gpu() ? model_.gpu_chunk() : 4 * CPU_CHUNK;
                 int i = start;
                 while (i < end && !(i > start && (client_gone(client) || server_stop))) {
                     float* feat_ptr = mtp_ ? (prefill_feats.data() + size_t(i - start) * MTP_NUM_TARGET_LAYERS * HIDDEN_SIZE) : nullptr;

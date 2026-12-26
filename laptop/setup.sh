@@ -91,6 +91,7 @@ if [ "$(cat "$TK/.kit-done" 2>/dev/null || true)" != "$(sha256sum < "$KIT/cuda-p
   done < "$KIT/cuda-packages.txt"
   sha256sum < "$KIT/cuda-packages.txt" > "$TK/.kit-done"
 fi
+[ -e "$TK/lib64" ] || [ ! -d "$TK/lib" ] || ln -s lib "$TK/lib64"
 "$TK/bin/nvcc" --version | tail -2 | head -1
 
 export PATH="$TK/bin:$PATH"
@@ -152,7 +153,9 @@ say "Tokenizer and settings"
 fi
 
 say "Settings"
-python3 "$KIT/kit.py" --home "$HOME_DIR" configure --model "$MODEL"
+PY=python3
+[ -x "$HOME_DIR/venv/bin/python" ] && PY="$HOME_DIR/venv/bin/python"
+"$PY" "$KIT/kit.py" --home "$HOME_DIR" configure --model "$MODEL"
 
 cat <<EOF
 

@@ -8,5 +8,5 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 if [[ $# == 0 ]]; then set -- --serve --host 127.0.0.1 --port 9931 --model "$here/model"; fi
 exec systemd-run --user --scope --quiet --collect \
-    -p MemoryMax="${MEM:-22G}" -p MemorySwapMax=0 -p CPUQuota="$(( ${CPUS:-6} * 100 ))%" -p CPUWeight=20 -p IOWeight=20 \
+    -p MemoryMax="${MEM:-22G}" -p MemorySwapMax=0 -p CPUQuota="$(( ${CPUS:-8} * 100 ))%" -p CPUWeight=20 -p IOWeight=20 \
     nice -n 10 "$here/inkling" "$@"

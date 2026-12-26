@@ -19,6 +19,7 @@ from harness.term import cli
 from harness.term.agent import Agent, Settings
 from harness.term.ahead import Ahead, extends, segments, settled
 from harness.term.client import Client, Reply, ServerError, check_local_url
+from harness.term.sandbox import SandboxError, SrtSandbox, build_settings, command_env
 from harness.term.tools import SCHEMAS, Decision, Tools, clip, matches_prefix, suggest_prefix
 
 PY = f'"{sys.executable}"' if os.name == "nt" else sys.executable
@@ -276,8 +277,11 @@ class LoopTest(Workspace):
 class CliTest(Workspace):
     def cli(self, server, typed, *args):
         out = io.StringIO()
+        base = ["-C", str(self.root), "--url", server.url, "--log-dir", str(self.root.parent / "log")]
+        if "--sandbox" not in args:
+            base.append("--no-sandbox")
         with mock.patch("sys.stdin", io.StringIO(typed)), contextlib.redirect_stdout(out):
-            code = cli.main(["-C", str(self.root), "--url", server.url, "--log-dir", str(self.root.parent / "log"), *args])
+            code = cli.main([*base, *(a for a in args if a != "--sandbox")])
         return code, out.getvalue()
 
     def test_approve_reject_always_resume(self):
@@ -494,7 +498,7 @@ class TypingTest(Workspace):
         pid, fd = pty.fork()
         if pid == 0:
             os.environ.update(TERM="xterm", NO_COLOR="1")
-            os.execv(sys.executable, [sys.executable, "-B", "-m", "harness.term", "-C", str(self.root), "--url", server.url, "--no-log"])
+            os.execv(sys.executable, [sys.executable, "-B", "-m", "harness.term", "-C", str(self.root), "--url", server.url, "--no-log", "--no-sandbox"])
         self.screen = b""
 
         def read():
@@ -566,6 +570,94 @@ class TypingTest(Workspace):
             self.keys(b"it does\r")
             self.see(b"done")
             self.keys(b"/quit\r")
+
+
+class SandboxTest(Workspace):
+    def test_settings_block_network_git_writes_and_secrets(self):
+        repo = self.root.parent / "repo"
+        sub = repo / "sub"
+        sub.mkdir(parents=True)
+        (repo / ".git").mkdir()
+        home = self.root.parent / "home"
+        cfg = build_settings(sub, home=home)
+        self.assertEqual(cfg["network"]["allowedDomains"], [])
+        self.assertFalse(cfg["network"]["allowLocalBinding"])
+        self.assertIn(str(sub.resolve()), cfg["filesystem"]["allowWrite"])
+        self.assertIn(str((sub / ".git").resolve()), cfg["filesystem"]["denyWrite"])
+        self.assertIn(str((repo / ".git").resolve()), cfg["filesystem"]["denyWrite"])
+        self.assertIn(str((home / ".ssh").resolve()), cfg["filesystem"]["denyRead"])
+        self.assertIn(str((home / ".inkling-term").resolve()), cfg["filesystem"]["denyRead"])
+        self.assertIn(str((home / ".gitconfig").resolve()), cfg["filesystem"]["denyWrite"])
+
+    def test_command_env_scrubs_secrets_and_disables_optional_locks(self):
+        env = command_env({"PATH": "/usr/bin", "GH_TOKEN": "x", "INKLING_API_KEY": "y", "SSH_AUTH_SOCK": "/tmp/s"})
+        self.assertEqual(env["GIT_OPTIONAL_LOCKS"], "0")
+        for key in ("GH_TOKEN", "INKLING_API_KEY", "SSH_AUTH_SOCK"):
+            self.assertNotIn(key, env)
+
+    def test_missing_srt_fails_closed_by_default(self):
+        err = io.StringIO()
+        with mock.patch("shutil.which", return_value=None), contextlib.redirect_stderr(err):
+            code = cli.main(["-C", str(self.root), "--url", "http://127.0.0.1:9/v1", "--no-log"])
+        self.assertEqual(code, 2)
+        self.assertIn("srt", err.getvalue())
+        self.assertIn("setup.sh", err.getvalue())
+
+    def test_sandbox_auto_approves_by_default_and_cleans_up(self):
+        fake = self.root.parent / "fake-srt"
+        fake.write_text("#!/bin/sh\nwhile [ $# -gt 0 ]; do case $1 in -c) shift; exec /bin/sh -c \"$1\";; *) shift;; esac; done\n")
+        fake.chmod(0o755)
+        sb = SrtSandbox.create(self.root, exe=str(fake))
+        settings_path = sb.settings_path
+        self.assertTrue(settings_path.is_file())
+        self.assertEqual(sb.argv("echo hi"), [str(fake), "--settings", str(settings_path), "-c", "echo hi"])
+        script = [tool("write_file", {"path": "a.txt", "content": "hi\n"}), tool("run_command", {"command": "cat a.txt"}), [{"content": "done"}]]
+        out = io.StringIO()
+        with FakeServer(script) as s, mock.patch.object(SrtSandbox, "create", return_value=sb), mock.patch("sys.stdin", io.StringIO("")), contextlib.redirect_stdout(out):
+            code = cli.main(["-C", str(self.root), "--url", s.url, "--no-log", "go"])
+        self.assertEqual(code, 0)
+        self.assertEqual((self.root / "a.txt").read_text(), "hi\n")
+        self.assertIn("done", out.getvalue())
+        self.assertNotIn("Allow?", out.getvalue())
+        self.assertFalse(settings_path.exists())
+
+    def test_ask_keeps_prompts_with_sandbox(self):
+        fake = self.root.parent / "fake-srt"
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        fake.chmod(0o755)
+        sb = SrtSandbox.create(self.root, exe=str(fake))
+        script = [tool("write_file", {"path": "a.txt", "content": "hi\n"}), [{"content": "done"}]]
+        out = io.StringIO()
+        with FakeServer(script) as s, mock.patch.object(SrtSandbox, "create", return_value=sb), mock.patch("sys.stdin", io.StringIO("n\n")), contextlib.redirect_stdout(out):
+            code = cli.main(["-C", str(self.root), "--url", s.url, "--no-log", "--ask", "go"])
+        self.assertEqual(code, 0)
+        self.assertIn("Allow?", out.getvalue())
+        self.assertFalse((self.root / "a.txt").exists())
+
+    def test_real_srt_allows_git_read_and_blocks_git_write_and_net(self):
+        import shutil
+        if not shutil.which("srt"):
+            self.skipTest("srt not installed")
+        probe = subprocess.run(["srt", "-c", "true"], capture_output=True, text=True)
+        if probe.returncode != 0 or "Creating new namespace failed" in probe.stderr:
+            self.skipTest("nested user namespaces unavailable")
+        subprocess.run(["git", "-C", str(self.root), "init", "-q"], check=True)
+        (self.root / "a.txt").write_text("one\n")
+        subprocess.run(["git", "-C", str(self.root), "add", "a.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"], check=True)
+        (self.root / "a.txt").write_text("two\n")
+        sb = SrtSandbox.create(self.root)
+        self.addCleanup(sb.close)
+        tools = Tools(self.root, lambda r: Decision(True), sandbox=sb)
+        self.addCleanup(tools.close)
+        self.assertTrue(tools.run(call("run_command", {"command": "git status -s"})).ok)
+        diff = tools.run(call("run_command", {"command": "git diff"}))
+        self.assertTrue(diff.ok)
+        self.assertIn("-one", diff.text)
+        self.assertIn("+two", diff.text)
+        self.assertFalse(tools.run(call("run_command", {"command": "git commit -am blocked"})).ok)
+        self.assertFalse(tools.run(call("run_command", {"command": "touch .git/blocked"})).ok)
+        self.assertFalse(tools.run(call("run_command", {"command": f"{PY} -c \"import urllib.request; urllib.request.urlopen('https://example.com', timeout=3)\""})).ok)
 
 
 if __name__ == "__main__":

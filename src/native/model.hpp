@@ -28,9 +28,9 @@ struct GpuConfig {
     bool enabled = false;
 #endif
     int ctx = 262144;
-    int chunk = 512;
+    int chunk = 0;         // zero selects the prompt capacity from available VRAM
     int reserve_mb = 200;
-    int host_experts = -1, host_head = -1, half_window = -1; // -1: only on small cards, see gpu::Options
+    int host_experts = -1, host_head = -1, half_window = -1; // -1: use gpu::Options defaults
     int host_tokens = 3;
     bool pin_experts = false;
 };
@@ -831,6 +831,7 @@ public:
 
 #ifdef INKLING_CUDA
     bool on_gpu() const { return gpu_ != nullptr; }
+    int gpu_chunk() const { return gpu_->chunk(); }
     bool half_window() const { return gpu_ && gpu_->half_window(); }
     KvPage new_page() const {
         return gpu_ ? gpu_->new_page() : KvPage(new float[size_t(2) * KV_PAGE * KV_DIM], [](void* f) { delete[] static_cast<float*>(f); });
@@ -872,6 +873,7 @@ public:
     }
 #else
     bool on_gpu() const { return false; }
+    int gpu_chunk() const { return 0; }
     bool half_window() const { return false; }
     void forward_draft(const int*, int, InferenceState&, std::vector<float>&) const { throw std::runtime_error("Guessed tokens need the GPU backend"); }
     void rewind(InferenceState&, int) const { throw std::runtime_error("Guessed tokens need the GPU backend"); }

@@ -38,9 +38,9 @@ struct ModelDesc {
 
 struct Options {
     int ctx = 262144;     // most tokens in a context; memory for them is taken as the context grows
-    int chunk = 512;      // prompt tokens per pass
+    int chunk = 0;         // zero selects the prompt capacity from available VRAM
     int reserve_mb = 200; // VRAM left free
-    // -1: on for cards with less than 6 GB, off for others
+    // -1 enables host experts and enables host head and half window below 6 GB
     int host_experts = -1; // compute experts that are not in VRAM on the CPU when few tokens need them
     int host_head = -1;    // keep the output matrix (0.9 GB) in RAM and compute the scores of the next token there
     int half_window = -1;  // half floats for the sliding layers' history too, as for the full layers

@@ -3,7 +3,7 @@
 For x86-64 Ubuntu, also in a virtual machine. The server listens on 127.0.0.1 only, and after setup nothing goes over the network.
 
 `setup.sh` builds two engines: the one of this repository and [Strata](https://github.com/Niko1221/Strata) with `strata.patch`, which makes it fit
-in 4 GB (`--no-strata` leaves it out). `bench.sh` measures both and `launch.sh` starts the faster one, or the one given with `--engine own` or
+in 4 GB (`--no-strata` leaves it out). Run the repository root's `../setup.sh` once to install `srt` for the agent's default sandbox. `bench.sh` measures both and `launch.sh` starts the faster one, or the one given with `--engine own` or
 `--engine strata`. Read-ahead while typing and the prompt cache on disk need this repository's engine.
 
 Settings, compiler, logs and the prompt cache are in `~/.local/share/inkling`. `bench.sh` can take more than an hour, `bench.sh --no-sweep` takes some

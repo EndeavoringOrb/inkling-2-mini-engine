@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .sandbox import SrtSandbox
+
 SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox"}
 # Reading is the slow part on a small computer, so results are short; the full text of a command stays available through read_history.
 MAX_READ_LINES = 250
@@ -147,9 +149,10 @@ class Past:
 
 
 class Tools:
-    def __init__(self, root: Path, approve: Callable[[Request], Decision]) -> None:
+    def __init__(self, root: Path, approve: Callable[[Request], Decision], sandbox: SrtSandbox | None = None) -> None:
         self.root = root.resolve()
         self.approve = approve
+        self.sandbox = sandbox
         self.live: Callable[[str], None] = lambda text: None  # gets the output of a command while it runs
         self.history: list[Past] = []
         self._background: list[int] = []  # process groups that outlived their command
@@ -175,7 +178,8 @@ class Tools:
             raise ToolError(f"{self._rel(base)} does not exist")
         files: list[Path] | None = None
         try:
-            out = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=base, capture_output=True, timeout=30)
+            env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+            out = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=base, env=env, capture_output=True, timeout=30)
             if out.returncode == 0:
                 files = [base / os.fsdecode(n) for n in out.stdout.split(b"\0") if n]
         except (OSError, subprocess.TimeoutExpired):
@@ -408,8 +412,12 @@ class Tools:
         fd, name = tempfile.mkstemp(prefix="inkling-term-", suffix=".out")
         self._outputs.append(name)
         with os.fdopen(fd, "wb") as sink:
-            proc = subprocess.Popen(command if shell else ["/bin/bash", "-c", command], shell=shell, cwd=self.root,
-                                    stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT, start_new_session=posix)
+            if self.sandbox is not None:
+                proc = subprocess.Popen(self.sandbox.argv(command), shell=False, cwd=self.root, env=self.sandbox.env(),
+                                        stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT, start_new_session=posix)
+            else:
+                proc = subprocess.Popen(command if shell else ["/bin/bash", "-c", command], shell=shell, cwd=self.root,
+                                        stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT, start_new_session=posix)
         note, end = "", time.monotonic() + timeout
         with open(name, "rb") as out:
             decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -445,6 +453,8 @@ class Tools:
 
     def close(self) -> None:
         """Stops what commands left running and removes their output files."""
+        if self.sandbox is not None:
+            self.sandbox.close()
         for group in self._background:
             try:
                 os.killpg(group, signal.SIGTERM)
