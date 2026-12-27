@@ -7,6 +7,7 @@
 #include "../gpu/backend.hpp"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <immintrin.h>
 
@@ -202,6 +203,47 @@ template <class F> inline void share(ThreadPool& pool, int blocks, F&& f) {
     });
 }
 
+// One expert for up to MAX_T tokens on the calling thread. x: rounded to BF16, q: the same from prepare_nvfp4 (NVFP4 only).
+template <class Job> inline void run_expert_tokens(const Job& j, const float* const* x, const Sf4Input* const* q, int n, float* const* out) noexcept {
+    constexpr int H = 2304, EH = 1152;
+    alignas(32) float act[MAX_T][EH];
+    alignas(32) Sf4Input aq[MAX_T];
+    const size_t wb_up = j.nvfp4 ? H / 2 : H, sb_up = j.nvfp4 ? H / 16 : H / 32;
+    const size_t wb_dn = j.nvfp4 ? EH / 2 : EH, sb_dn = j.nvfp4 ? EH / 16 : EH / 32;
+    with_count(n, [&](auto T) {
+        for (int r = 0; r < EH; r += 8) {
+            alignas(32) float g[T][8], u[T][8];
+            for (int k = 0; k < 8; ++k) {
+                const uint8_t* w = j.w13 + size_t(2 * (r + k)) * wb_up;
+                const uint8_t* s = j.w13_scales + size_t(2 * (r + k)) * sb_up;
+                float go[T], uo[T];
+                if (j.nvfp4) {
+                    row_nvfp4<T>(w, s, j.w13_global, q, H, go);
+                    row_nvfp4<T>(w + wb_up, s + sb_up, j.w13_global, q, H, uo);
+                } else {
+                    row_mxfp8<T>(w, s, 1.f, x, H, go);
+                    row_mxfp8<T>(w + wb_up, s + sb_up, 1.f, x, H, uo);
+                }
+                for (int t = 0; t < T; ++t) { g[t][k] = go[t]; u[t][k] = uo[t]; }
+            }
+            for (int t = 0; t < T; ++t)
+                _mm256_store_ps(act[t] + r, softcapped_swiglu_ps(round_bf16_ps(_mm256_load_ps(g[t])), round_bf16_ps(_mm256_load_ps(u[t]))));
+        }
+        const float* ap[T];
+        const Sf4Input* aqp[T];
+        for (int t = 0; t < T; ++t) {
+            ap[t] = act[t];
+            if (j.nvfp4) { prepare_nvfp4(act[t], EH, aq[t]); aqp[t] = &aq[t]; }
+        }
+        for (int r = 0; r < H; ++r) {
+            float y[T];
+            if (j.nvfp4) row_nvfp4<T>(j.w2 + size_t(r) * wb_dn, j.w2_scales + size_t(r) * sb_dn, j.w2_global, aqp, EH, y);
+            else row_mxfp8<T>(j.w2 + size_t(r) * wb_dn, j.w2_scales + size_t(r) * sb_dn, 1.f, ap, EH, y);
+            for (int t = 0; t < T; ++t) out[t][r] = round_bf16(y[t]);
+        }
+    });
+}
+
 // Every job is one expert with the inputs of one or more tokens (rounded to BF16 here). Jobs may have any size.
 inline void run_experts(const gpu::HostJob* jobs, int count, ThreadPool& pool) {
     constexpr int H = 2304, EH = 1152, UP_ROWS = 96, DOWN_ROWS = 192;
@@ -243,42 +285,7 @@ inline void run_experts(const gpu::HostJob* jobs, int count, ThreadPool& pool) {
                 x[t] = xs + (p.at + size_t(t)) * H;
                 q[t] = qs + (p.at + size_t(t));
             }
-            alignas(32) float act[MAX_T][EH];
-            alignas(32) Sf4Input aq[MAX_T];
-            const size_t wb_up = j.nvfp4 ? H / 2 : H, sb_up = j.nvfp4 ? H / 16 : H / 32;
-            const size_t wb_dn = j.nvfp4 ? EH / 2 : EH, sb_dn = j.nvfp4 ? EH / 16 : EH / 32;
-            with_count(p.n, [&](auto T) {
-                for (int r = 0; r < EH; r += 8) {
-                    alignas(32) float g[T][8], u[T][8];
-                    for (int k = 0; k < 8; ++k) {
-                        const uint8_t* w = j.w13 + size_t(2 * (r + k)) * wb_up;
-                        const uint8_t* s = j.w13_scales + size_t(2 * (r + k)) * sb_up;
-                        float go[T], uo[T];
-                        if (j.nvfp4) {
-                            row_nvfp4<T>(w, s, j.w13_global, q, H, go);
-                            row_nvfp4<T>(w + wb_up, s + sb_up, j.w13_global, q, H, uo);
-                        } else {
-                            row_mxfp8<T>(w, s, 1.f, x, H, go);
-                            row_mxfp8<T>(w + wb_up, s + sb_up, 1.f, x, H, uo);
-                        }
-                        for (int t = 0; t < T; ++t) { g[t][k] = go[t]; u[t][k] = uo[t]; }
-                    }
-                    for (int t = 0; t < T; ++t)
-                        _mm256_store_ps(act[t] + r, softcapped_swiglu_ps(round_bf16_ps(_mm256_load_ps(g[t])), round_bf16_ps(_mm256_load_ps(u[t]))));
-                }
-                const float* ap[T];
-                const Sf4Input* aqp[T];
-                for (int t = 0; t < T; ++t) {
-                    ap[t] = act[t];
-                    if (j.nvfp4) { prepare_nvfp4(act[t], EH, aq[t]); aqp[t] = &aq[t]; }
-                }
-                for (int r = 0; r < H; ++r) {
-                    float y[T];
-                    if (j.nvfp4) row_nvfp4<T>(j.w2 + size_t(r) * wb_dn, j.w2_scales + size_t(r) * sb_dn, j.w2_global, aqp, EH, y);
-                    else row_mxfp8<T>(j.w2 + size_t(r) * wb_dn, j.w2_scales + size_t(r) * sb_dn, 1.f, ap, EH, y);
-                    for (int t = 0; t < T; ++t) j.out[p.first + t][r] = round_bf16(y[t]);
-                }
-            });
+            run_expert_tokens(j, x, q, p.n, j.out + p.first);
         });
         return;
     }
@@ -332,6 +339,167 @@ inline void run_experts(const gpu::HostJob* jobs, int count, ThreadPool& pool) {
             }
         });
     });
+}
+
+// -------- experts with many tokens: float products in blocks of 6 rows, DEPTH columns and 16 tokens
+
+constexpr int DEPTH = 288, PANEL = 16;
+
+// Decodes DEPTH weights of one row. `from`: first column.
+inline void decode_nvfp4(const uint8_t* w, const uint8_t* sc, int from, float* out) noexcept {
+    const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12), low = _mm_set1_epi8(15);
+    w += from / 2; sc += from / 16;
+    for (int g = 0; g < DEPTH / 16; ++g) {
+        const __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + g * 8));
+        const __m128i v = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_unpacklo_epi8(raw, _mm_srli_epi16(raw, 4)), low));
+        const __m256 s = _mm256_set1_ps(fp8_e4m3(sc[g]) * 0.5f);
+        _mm256_storeu_ps(out + g * 16, _mm256_mul_ps(s, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v))));
+        _mm256_storeu_ps(out + g * 16 + 8, _mm256_mul_ps(s, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v, 8)))));
+    }
+}
+inline void decode_mxfp8(const uint8_t* w, const uint8_t* sc, int from, float* out) noexcept {
+    w += from; sc += from / 32;
+    for (int g = 0; g < DEPTH / 32; ++g) {
+        const __m256 s = _mm256_set1_ps(fp8_e8m0(sc[g]) * 256.0f);
+        for (int k = 0; k < 32; k += 8)
+            _mm256_storeu_ps(out + g * 32 + k, _mm256_mul_ps(s, e4m3_x8_div256(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + g * 32 + k)))));
+    }
+}
+
+// sum[6][16] += w[6][DEPTH] * x[DEPTH][16]
+inline void product_6x16(const float* w, const float* x, float* sum) noexcept {
+    __m256 a[6][2];
+    for (int r = 0; r < 6; ++r) { a[r][0] = _mm256_load_ps(sum + r * 16); a[r][1] = _mm256_load_ps(sum + r * 16 + 8); }
+    for (int k = 0; k < DEPTH; ++k) {
+        const __m256 x0 = _mm256_load_ps(x + k * 16), x1 = _mm256_load_ps(x + k * 16 + 8);
+#pragma GCC unroll 6
+        for (int r = 0; r < 6; ++r) {
+            const __m256 v = _mm256_broadcast_ss(w + r * DEPTH + k);
+            a[r][0] = _mm256_fmadd_ps(v, x0, a[r][0]);
+            a[r][1] = _mm256_fmadd_ps(v, x1, a[r][1]);
+        }
+    }
+    for (int r = 0; r < 6; ++r) { _mm256_store_ps(sum + r * 16, a[r][0]); _mm256_store_ps(sum + r * 16 + 8, a[r][1]); }
+}
+// The same for up to 8 tokens
+inline void product_6x8(const float* w, const float* x, float* sum) noexcept {
+    __m256 a[6];
+    for (int r = 0; r < 6; ++r) a[r] = _mm256_load_ps(sum + r * 16);
+    for (int k = 0; k < DEPTH; ++k) {
+        const __m256 x0 = _mm256_load_ps(x + k * 16);
+#pragma GCC unroll 6
+        for (int r = 0; r < 6; ++r) a[r] = _mm256_fmadd_ps(_mm256_broadcast_ss(w + r * DEPTH + k), x0, a[r]);
+    }
+    for (int r = 0; r < 6; ++r) _mm256_store_ps(sum + r * 16, a[r]);
+}
+
+inline void transpose8(const float* const* in, float* out, int stride) noexcept { // out[i * stride + t] = in[t][i] for 8 x 8
+    __m256 r[8], t[8];
+    for (int i = 0; i < 8; ++i) r[i] = _mm256_loadu_ps(in[i]);
+    for (int i = 0; i < 4; ++i) { t[2 * i] = _mm256_unpacklo_ps(r[2 * i], r[2 * i + 1]); t[2 * i + 1] = _mm256_unpackhi_ps(r[2 * i], r[2 * i + 1]); }
+    for (int i = 0; i < 2; ++i) {
+        r[4 * i] = _mm256_shuffle_ps(t[4 * i], t[4 * i + 2], 0x44); r[4 * i + 1] = _mm256_shuffle_ps(t[4 * i], t[4 * i + 2], 0xEE);
+        r[4 * i + 2] = _mm256_shuffle_ps(t[4 * i + 1], t[4 * i + 3], 0x44); r[4 * i + 3] = _mm256_shuffle_ps(t[4 * i + 1], t[4 * i + 3], 0xEE);
+    }
+    for (int i = 0; i < 4; ++i) {
+        _mm256_storeu_ps(out + i * stride, _mm256_permute2f128_ps(r[i], r[i + 4], 0x20));
+        _mm256_storeu_ps(out + (i + 4) * stride, _mm256_permute2f128_ps(r[i], r[i + 4], 0x31));
+    }
+}
+
+// y[panel][rows][16] = W[rows, cols] * x[panel][cols][16] for `tokens` tokens. rows: a multiple of 6, cols: a multiple of DEPTH.
+inline void multiply(bool nv, const uint8_t* w, const uint8_t* sc, int rows, int cols, const float* x, int tokens, float* y) noexcept {
+    const size_t wb = size_t(nv ? cols / 2 : cols), sb = size_t(nv ? cols / 16 : cols / 32);
+    const int panels = (tokens + PANEL - 1) / PANEL;
+    std::fill(y, y + size_t(panels) * size_t(rows) * PANEL, 0.f);
+    alignas(32) float block[6 * DEPTH];
+    for (int c = 0; c < cols; c += DEPTH)
+        for (int r = 0; r < rows; r += 6) {
+            for (int i = 0; i < 6; ++i) {
+                const uint8_t *wr = w + size_t(r + i) * wb, *sr = sc + size_t(r + i) * sb;
+                _mm_prefetch(reinterpret_cast<const char*>(wr + 6 * wb + (nv ? c / 2 : c)), _MM_HINT_T0);
+                if (nv) decode_nvfp4(wr, sr, c, block + i * DEPTH); else decode_mxfp8(wr, sr, c, block + i * DEPTH);
+            }
+            for (int p = 0; p < panels; ++p) {
+                const float* xp = x + (size_t(p) * size_t(cols) + size_t(c)) * PANEL;
+                float* yp = y + (size_t(p) * size_t(rows) + size_t(r)) * PANEL;
+                if (tokens - p * PANEL > 8) product_6x16(block, xp, yp); else product_6x8(block, xp, yp);
+            }
+        }
+}
+
+struct alignas(32) Line { float f[8]; };
+
+// One expert for all tokens of a job on the calling thread. x: [H] each, rounded to BF16 here. out16: BF16, [tokens, H].
+inline void run_expert_batch(const gpu::HostBatch& j) {
+    constexpr int H = 2304, EH = 1152;
+    if (j.tokens <= (j.nvfp4 ? 12 : 8)) { // row by row is faster
+        alignas(32) float x[MAX_T][H], y[MAX_T][H];
+        alignas(32) Sf4Input q[MAX_T];
+        const float* xs[MAX_T]; const Sf4Input* qs[MAX_T]; float* ys[MAX_T];
+        for (int t = 0; t < MAX_T; ++t) { xs[t] = x[t]; qs[t] = &q[t]; ys[t] = y[t]; }
+        for (int first = 0; first < j.tokens; first += MAX_T) {
+            const int n = std::min(MAX_T, j.tokens - first);
+            for (int t = 0; t < n; ++t) {
+                const float* from = j.x + size_t(j.entries[first + t] / 8) * H;
+                for (int i = 0; i < H; i += 8) _mm256_store_ps(x[t] + i, round_bf16_ps(_mm256_loadu_ps(from + i)));
+                if (j.nvfp4) prepare_nvfp4(x[t], H, q[t]);
+            }
+            run_expert_tokens(j, xs, qs, n, ys);
+            for (int t = 0; t < n; ++t)
+                for (int i = 0; i < H; ++i) j.out[size_t(first + t) * H + size_t(i)] = uint16_t(std::bit_cast<uint32_t>(y[t][i]) >> 16);
+        }
+        return;
+    }
+    static thread_local std::vector<Line> buffer;
+    const size_t panels = size_t(j.tokens + PANEL - 1) / PANEL;
+    if (buffer.size() < panels * (H + H + EH) * PANEL / 8) buffer.resize(panels * (H + H + EH) * PANEL / 8);
+    float *x = buffer.data()->f, *y = x + panels * H * PANEL, *act = y + panels * H * PANEL;
+    alignas(32) static const float zeros[H] = {};
+    for (size_t p = 0; p < panels; ++p)
+        for (int half = 0; half < 2; ++half) {
+            const float* in[8];
+            for (int t = 0; t < 8; ++t) {
+                const int at = int(p) * PANEL + half * 8 + t;
+                in[t] = at < j.tokens ? j.x + size_t(j.entries[at] / 8) * H : zeros;
+            }
+            float* to = x + p * H * PANEL + half * 8;
+            for (int i = 0; i < H; i += 8) {
+                const float* row[8];
+                for (int t = 0; t < 8; ++t) row[t] = in[t] + i;
+                transpose8(row, to + i * PANEL, PANEL);
+                for (int k = 0; k < 8; ++k) _mm256_store_ps(to + (i + k) * PANEL, round_bf16_ps(_mm256_load_ps(to + (i + k) * PANEL)));
+            }
+        }
+    multiply(j.nvfp4, j.w13, j.w13_scales, H, H, x, j.tokens, y);
+    const __m256 up = _mm256_set1_ps(j.w13_global), down = _mm256_set1_ps(j.w2_global);
+    for (size_t p = 0; p < panels; ++p)
+        for (size_t r = 0; r < EH; ++r)
+            for (size_t k = 0; k < PANEL; k += 8) {
+                const float* v = y + (p * H + 2 * r) * PANEL + k;
+                _mm256_store_ps(act + (p * EH + r) * PANEL + k, softcapped_swiglu_ps(round_bf16_ps(_mm256_mul_ps(_mm256_load_ps(v), up)),
+                                                                                    round_bf16_ps(_mm256_mul_ps(_mm256_load_ps(v + PANEL), up))));
+            }
+    multiply(j.nvfp4, j.w2, j.w2_scales, H, EH, act, j.tokens, y);
+    for (int t = 0; t < j.tokens; t += 8) {
+        const float* yp = y + size_t(t / PANEL) * H * PANEL + t % PANEL;
+        const int n = std::min(8, j.tokens - t);
+        for (int i = 0; i < H; i += 8) {
+            alignas(32) float rows[64];
+            const float* col[8];
+            for (int k = 0; k < 8; ++k) col[k] = yp + (i + k) * PANEL;
+            transpose8(col, rows, 8);
+            for (int k = 0; k < n; ++k) {
+                const __m256i v = _mm256_srli_epi32(_mm256_castps_si256(round_bf16_ps(_mm256_mul_ps(_mm256_load_ps(rows + k * 8), down))), 16);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(j.out + size_t(t + k) * H + i), _mm_packus_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1)));
+            }
+        }
+    }
+}
+
+// Jobs are taken in order, so the longest should come first.
+inline void run_batches(const gpu::HostBatch* jobs, int count, ThreadPool& pool) {
+    share(pool, count, [=](int i) { run_expert_batch(jobs[i]); });
 }
 
 // logits[t] = softcap(W x[t]) for up to 8 tokens

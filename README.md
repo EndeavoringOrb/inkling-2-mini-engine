@@ -33,6 +33,7 @@ python3 -m harness.term -C ~/project
 |---|---|
 | `--ctx N`, `--chunk N` | longest context; prompt tokens per pass (default 0 chooses up to 2048 based on free VRAM) |
 | `--host-experts 0\|1`, `--host-tokens N` | by default the CPU computes experts that are not in VRAM and that at most N tokens need |
+| `--host-share PERCENT` | share of a prompt's experts for the CPU: 100 plans equal times for CPU and GPU (default on Maxwell), 0 turns it off (default elsewhere) |
 | `--host-head 0\|1`, `--half-window 0\|1` | save about 0.9 GB and 0.25 GB of VRAM (these two are on by default below 6 GB) |
 | `--pin-experts` | faster copies to the card, for 15 GB of page-locked RAM |
 | `--kv-cache DIR`, `--kv-cache-gb N` | keep prompts that were read on disk. The files hold what you sent |
@@ -49,7 +50,9 @@ workspace and temp dir, sensitive credential paths denied, and a read-only `.git
 
 Run `./setup.sh` (safe to re-run) to install `srt` and its Linux prerequisites (`bubblewrap`, `socat`, `ripgrep`); pass a model folder to also
 build/update the laptop engines, or re-run with no arguments later to rebuild using the saved model folder.
-`@path` or `@path:10-60` attaches a file or an image. `/help` lists the commands and `--help` the options.
+`@path` or `@path:10-60` attaches a file or an image. `Enter` sends, `Shift+Enter` (or `Alt+Enter`, or trailing `\`) inserts a newline,
+`Esc` (or `Ctrl-C`) interrupts, `/continue` resumes an interrupted or cut-off answer seamlessly from where it stopped, and
+`/history` / `/resume` (or `--history` / `--resume` / `--resume-id N|ID`) manage saved chats. `/help` lists all commands and `--help` the options.
 
 ## Tests
 

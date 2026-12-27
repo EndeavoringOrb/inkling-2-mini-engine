@@ -137,6 +137,22 @@ static void check_host_experts() {
             for (size_t r = 0; r < H; ++r) { const float want = dot(w2, s2, r, EH, g2, hidden.data()); error += std::fabs(double(want) - out[t][r]); size += std::fabs(want); }
             require(size > 0 && error / size < 2e-3, "Host expert");
         }
+        // The path for many tokens against the one above, which is compared with the reference
+        std::vector<float> many(20 * H), want(20 * H);
+        std::vector<uint16_t> got(20 * H);
+        std::vector<int> entries;
+        std::vector<const float*> from; std::vector<float*> to;
+        for (float& f : many) f = float(int(rng() % 4001) - 2000) / 1000.f;
+        for (size_t t = 0; t < 20; ++t) { entries.push_back(int((19 - t) * 8 + t % 8)); from.push_back(&many[(19 - t) * H]); to.push_back(&want[t * H]); }
+        for (const int n : {1, 7, 13, 20}) {
+            const gpu::HostJob job{nv, w13.data(), s13.data(), w2.data(), s2.data(), g13, g2, n, from.data(), to.data()};
+            const gpu::HostBatch batch{nv, w13.data(), s13.data(), w2.data(), s2.data(), g13, g2, n, entries.data(), many.data(), got.data()};
+            host::run_experts(&job, 1, pool);
+            host::run_batches(&batch, 1, pool);
+            double error = 0, size = 0;
+            for (size_t i = 0; i < size_t(n) * H; ++i) { error += std::fabs(double(bf16(got[i])) - want[i]); size += std::fabs(want[i]); }
+            require(size > 0 && error / size < 2e-3, "Host expert batch");
+        }
     }
     std::vector<uint16_t> w(300 * H);
     for (uint16_t& v : w) v = uint16_t(0x3c00 | (rng() & 0x80ff));
@@ -226,6 +242,7 @@ int main(int argc, char** argv) {
             else if (flag == "--host-head" && i + 1 < argc) gpu.host_head = std::stoi(argv[++i]);
             else if (flag == "--half-window" && i + 1 < argc) gpu.half_window = std::stoi(argv[++i]);
             else if (flag == "--host-tokens" && i + 1 < argc) gpu.host_tokens = std::stoi(argv[++i]);
+            else if (flag == "--host-share" && i + 1 < argc) gpu.host_share = std::stoi(argv[++i]);
             else if (flag == "--pin-experts") gpu.pin_experts = true;
             else argv[kept++] = argv[i];
         }
@@ -430,7 +447,7 @@ int main(int argc, char** argv) {
             ThreadPool pool(threads);
             inkling::InklingModel model{model_dir / "model-00001-of-00001.safetensors", &pool};
             if (model.on_gpu()) {
-                inkling::require(!require_mtp, "--mtp is not available on the GPU (add --cpu to use it)");
+                inkling::require(!require_mtp, "--mtp is not available on the GPU in this mode (add --cpu to use it)");
                 use_mtp = false;
                 std::cerr << model.gpu_summary() << "\n";
             }
@@ -518,14 +535,24 @@ int main(int argc, char** argv) {
             inkling::Tokenizer tok{model_dir / "tokenizer.json"};
             ThreadPool pool(threads);
             inkling::InklingModel model{model_dir / "model-00001-of-00001.safetensors", &pool};
-            if (model.on_gpu()) {
-                inkling::require(!require_mtp, "--mtp is not available on the GPU (add --cpu to use it)");
-                use_mtp = false;
-                std::cerr << model.gpu_summary() << "\n";
-            }
             std::unique_ptr<inkling::MtpModel> mtp;
             auto mtp_path = model_dir / "mtp.safetensors";
-            if (use_mtp && std::filesystem::exists(mtp_path)) {
+            if (model.on_gpu()) {
+                if (use_mtp && std::filesystem::exists(mtp_path)) {
+                    auto cand = std::make_unique<inkling::MtpModel>(mtp_path, model, pool);
+                    if (model.attach_mtp(cand->gpu_desc())) {
+                        mtp = std::move(cand);
+                        std::cerr << "GPU MTP enabled\n";
+                    } else {
+                        inkling::require(!require_mtp, "--mtp did not fit on the GPU (add --cpu to use it)");
+                        use_mtp = false;
+                    }
+                } else {
+                    inkling::require(!require_mtp, "--mtp requires mtp.safetensors");
+                    use_mtp = false;
+                }
+                std::cerr << model.gpu_summary() << "\n";
+            } else if (use_mtp && std::filesystem::exists(mtp_path)) {
                 mtp = std::make_unique<inkling::MtpModel>(mtp_path, model, pool);
             } else if (require_mtp) {
                 throw std::runtime_error("Missing MTP checkpoint: " + mtp_path.string());
@@ -544,14 +571,15 @@ int main(int argc, char** argv) {
             inkling::InferenceState state;
             inkling::MtpState mtp_state;
             std::vector<float> prefill_feats;
-            if (mtp) prefill_feats.resize(size_t(prefill_n) * inkling::MTP_NUM_TARGET_LAYERS * inkling::HIDDEN_SIZE);
+            if (mtp && !model.on_gpu()) prefill_feats.resize(size_t(prefill_n) * inkling::MTP_NUM_TARGET_LAYERS * inkling::HIDDEN_SIZE);
 
             int decode_steps = 0;  // model passes of the last round's decode: with MTP, tok/s also depends on how many drafts were accepted
             auto run_one_round = [&](double& out_pre_s, double& out_gen_s, std::vector<int>& out_ids, std::string& out_hash) {
                 state.reset();
                 mtp_state.reset();
+                model.mtp_reset();
                 auto t_pre0 = std::chrono::steady_clock::now();
-                if (mtp) {
+                if (mtp && !model.on_gpu()) {
                     model.forward_tokens(ids.data(), prefill_n, 0, state, pool, true, prefill_feats.data());
                     mtp->store_context_kv(prefill_feats.data(), 0, prefill_n, mtp_state, pool);
                 } else {
@@ -565,9 +593,43 @@ int main(int argc, char** argv) {
                 out_ids.reserve(size_t(gen_n) + 1);
                 out_ids.push_back(cur_tok);
 
-                decode_steps = mtp ? 0 : gen_n;
+                decode_steps = (mtp || model.has_mtp()) ? 0 : gen_n;
                 auto t_gen0 = std::chrono::steady_clock::now();
-                if (mtp) {
+                if (model.has_mtp()) {
+                    const char* sp_env = std::getenv("INKLING_MTP_SPEC");
+                    const int k_spec_cfg = sp_env ? std::clamp(std::atoi(sp_env), 1, inkling::gpu::MAX_DRAFT - 1) : 7;
+                    std::vector<float> rows;
+                    int draft_ids[inkling::gpu::MAX_DRAFT];
+                    while (out_ids.size() < size_t(gen_n) + 1) {
+                        const int remain = gen_n + 1 - int(out_ids.size());
+                        const int k_spec = std::min({k_spec_cfg, remain, inkling::gpu_config.ctx - state.pos - 1});
+                        if (k_spec < 1) {
+                            model.forward_token(cur_tok, state.pos, state, pool, true);
+                            cur_tok = inkling::sample_token(state.logits.data(), inkling::UNPADDED_VOCAB, 0.0f, 1.0f, rng);
+                            out_ids.push_back(cur_tok);
+                            ++decode_steps;
+                            continue;
+                        }
+                        model.mtp_draft(cur_tok, state.pos, k_spec, draft_ids);
+                        int block[inkling::gpu::MAX_DRAFT];
+                        block[0] = cur_tok;
+                        for (int k = 0; k < k_spec; ++k) block[k + 1] = draft_ids[k];
+                        const int at = state.pos;
+                        model.forward_draft(block, k_spec + 1, state, rows);
+                        int right = 0;
+                        while (true) {
+                            cur_tok = inkling::sample_token(rows.data() + size_t(right) * inkling::UNPADDED_VOCAB,
+                                                            inkling::UNPADDED_VOCAB, 0.0f, 1.0f, rng);
+                            out_ids.push_back(cur_tok);
+                            if (out_ids.size() >= size_t(gen_n) + 1 || right == k_spec || cur_tok != block[right + 1]) break;
+                            ++right;
+                        }
+                        const int committed = 1 + right;
+                        model.rewind(state, at + committed);
+                        model.mtp_commit(at, committed);
+                        ++decode_steps;
+                    }
+                } else if (mtp) {
                     int out_tokens[inkling::MTP_BLOCK_SIZE];
                     while (out_ids.size() < size_t(gen_n) + 1) {
                         int committed = mtp->step_verify(cur_tok, model, state, mtp_state, pool, 0.0f, 1.0f, rng, out_tokens);
@@ -706,7 +768,7 @@ int main(int argc, char** argv) {
             ThreadPool pool(threads);
             inkling::InklingModel model{model_dir / "model-00001-of-00001.safetensors", &pool};
             if (model.on_gpu()) {
-                inkling::require(!require_mtp, "--mtp is not available on the GPU (add --cpu to use it)");
+                inkling::require(!require_mtp, "--mtp is not available on the GPU in this mode (add --cpu to use it)");
                 use_mtp = false;
                 std::cerr << model.gpu_summary() << "\n";
             }
@@ -732,7 +794,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         std::cerr << "Usage: inkling.exe [--serve] [--host 127.0.0.1] [--port 9931] [--model model] [--threads N] [--kv-cache DIR] [--kv-cache-gb 20] [--no-draft]\n"
-                  << "       GPU builds: [--ctx 262144] [--chunk N (0=auto)] [--vram-reserve MB] [--cpu] [--host-experts 0|1] [--host-tokens N] [--host-head 0|1]\n"
+                  << "       GPU builds: [--ctx 262144] [--chunk N (0=auto)] [--vram-reserve MB] [--cpu] [--host-experts 0|1] [--host-tokens N] [--host-share PERCENT] [--host-head 0|1]\n"
                   << "                   [--half-window 0|1] [--pin-experts] | --check-gpu MODEL_DIR [TOKENS [SAMPLES]]\n"
                   << "       inkling.exe --prompt TEXT [--max-tokens 64] | --self-test | --test-tokenizer TOKENIZER.JSON | --score-ref CKPT REF.JSON\n";
         return 2;

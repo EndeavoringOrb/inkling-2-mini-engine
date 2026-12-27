@@ -9,6 +9,7 @@ import http.client
 import ipaddress
 import json
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -78,6 +79,7 @@ class Info:
     models: list[str] = field(default_factory=list)
     context: int | None = None
     prefill: bool = False  # it has POST /prefill, which reads an unfinished prompt (this repository's engine)
+    continue_final: bool = False  # it supports continue_final_message on /chat/completions
 
 
 def _context_of(model: dict[str, Any]) -> int | None:
@@ -130,6 +132,20 @@ class Client:
         self.timeout_s = timeout_s
         self.info = Info()
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        self._conn_lock = threading.Lock()
+        self._active_conn: http.client.HTTPConnection | None = None
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        """Abort the in-flight chat() request, closing its socket so the server stops generating."""
+        with self._conn_lock:
+            self._cancelled = True
+            conn = self._active_conn
+        if conn is not None and conn.sock is not None:
+            try:
+                conn.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def _headers(self) -> dict[str, str]:
         return {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"}
@@ -154,7 +170,7 @@ class Client:
             answer = json.load(resp)
         data = [m for m in answer.get("data") or [] if isinstance(m, dict)]
         mine = next((m for m in data if m.get("id") == self.model), data[0] if data else {})
-        self.info = Info([str(m.get("id")) for m in data], _context_of(mine), bool(mine.get("prefill")))
+        self.info = Info([str(m.get("id")) for m in data], _context_of(mine), bool(mine.get("prefill")), bool(mine.get("continue_final_message")))
         return self.info.models
 
     def warm(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], effort: str, partial: str | None = None) -> Warm:
@@ -176,8 +192,10 @@ class Client:
         temperature: float,
         effort: str,
         on_delta: OnDelta | None = None,
+        continue_final_message: bool = False,
+        stop_event: threading.Event | None = None,
     ) -> Reply:
-        """One streamed completion. Ctrl-C closes the connection (which stops the server) and returns what arrived."""
+        """One streamed completion. Ctrl-C or cancel() closes the connection (which stops the server) and returns what arrived."""
         body: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
@@ -189,6 +207,8 @@ class Client:
         }
         if tools:
             body["tools"] = tools
+        if continue_final_message:
+            body["continue_final_message"] = True
         emit = on_delta or (lambda kind, text: None)
         text: list[str] = []
         thought: list[str] = []
@@ -196,39 +216,84 @@ class Client:
         reply = Reply(message={"role": "assistant"}, finish_reason="")
         start = time.monotonic()
         done = False
+        parts = urllib.parse.urlsplit(self.base_url + "/chat/completions")
+        kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        conn = kind(parts.hostname or "", parts.port, timeout=self.timeout_s)
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        path = parts.path + (f"?{parts.query}" if parts.query else "")
+        with self._conn_lock:
+            self._cancelled = False
+            self._active_conn = conn
+
+        def is_stopped() -> bool:
+            return self._cancelled or (stop_event is not None and stop_event.is_set())
+
         try:
-            with self._open("/chat/completions", body, self.timeout_s) as resp:
-                for raw in resp:
-                    line = raw.decode("utf-8", errors="replace").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        done = True
-                        break
-                    chunk = json.loads(data)
-                    if chunk.get("error"):
-                        raise ServerError(f"the server reported: {chunk['error']}")
-                    if chunk.get("usage"):
-                        reply.usage = chunk["usage"]
-                    for choice in chunk.get("choices") or []:
-                        delta = choice.get("delta") or {}
-                        if not reply.first_token_s and any(delta.get(k) for k in ("reasoning_content", "content", "tool_calls")):
-                            reply.first_token_s = time.monotonic() - start
-                        if delta.get("reasoning_content"):
-                            thought.append(delta["reasoning_content"])
-                            emit("reasoning", delta["reasoning_content"])
-                        if delta.get("content"):
-                            text.append(delta["content"])
-                            emit("content", delta["content"])
-                        for part in delta.get("tool_calls") or []:
-                            _merge_call(calls, part, emit)
-                        if choice.get("finish_reason"):
-                            reply.finish_reason = choice["finish_reason"]
+            if is_stopped():
+                reply.interrupted = True
+            else:
+                conn.request("POST", path, payload, self._headers())
+                resp = conn.getresponse()
+                if resp.status >= 400:
+                    detail = resp.read(4000).decode("utf-8", errors="replace")
+                    if is_stopped():
+                        reply.interrupted = True
+                    else:
+                        raise ServerError(f"the server answered HTTP {resp.status}: {detail}")
+                else:
+                    while True:
+                        if is_stopped():
+                            reply.interrupted = True
+                            break
+                        raw = resp.readline()
+                        if not raw:
+                            if is_stopped():
+                                reply.interrupted = True
+                            break
+                        line = raw.decode("utf-8", errors="replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            done = True
+                            break
+                        chunk = json.loads(data)
+                        if chunk.get("error"):
+                            raise ServerError(f"the server reported: {chunk['error']}")
+                        if chunk.get("usage"):
+                            reply.usage = chunk["usage"]
+                        for choice in chunk.get("choices") or []:
+                            delta = choice.get("delta") or {}
+                            if not reply.first_token_s and any(delta.get(k) for k in ("reasoning_content", "content", "tool_calls")):
+                                reply.first_token_s = time.monotonic() - start
+                            if delta.get("reasoning_content"):
+                                thought.append(delta["reasoning_content"])
+                                emit("reasoning", delta["reasoning_content"])
+                            if delta.get("content"):
+                                text.append(delta["content"])
+                                emit("content", delta["content"])
+                            for part in delta.get("tool_calls") or []:
+                                _merge_call(calls, part, emit)
+                            if choice.get("finish_reason"):
+                                reply.finish_reason = choice["finish_reason"]
         except KeyboardInterrupt:
             reply.interrupted = True
-        except (socket.timeout, ConnectionError, json.JSONDecodeError) as exc:
-            raise ServerError(f"the connection to the model server broke: {exc}") from exc
+        except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+            if is_stopped():
+                reply.interrupted = True
+            else:
+                if isinstance(exc, (OSError, http.client.HTTPException)) and not text and not thought and not calls and not done and not reply.finish_reason:
+                    raise ServerError(f"no model server at {self.base_url} ({exc})") from exc
+                raise ServerError(f"the connection to the model server broke: {exc}") from exc
+        finally:
+            with self._conn_lock:
+                self._active_conn = None
+            try:
+                conn.close()
+            except OSError:
+                pass
+        if not reply.interrupted and is_stopped():
+            reply.interrupted = True
         if not reply.interrupted and not done and not reply.finish_reason:
             raise ServerError("the server closed the connection before the answer was complete (its log says why)")
         reply.total_s = time.monotonic() - start

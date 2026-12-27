@@ -31,7 +31,7 @@ struct GpuConfig {
     int chunk = 0;         // zero selects the prompt capacity from available VRAM
     int reserve_mb = 200;
     int host_experts = -1, host_head = -1, half_window = -1; // -1: use gpu::Options defaults
-    int host_tokens = 3;
+    int host_tokens = 3, host_share = -1;
     bool pin_experts = false;
 };
 inline GpuConfig gpu_config;
@@ -355,11 +355,13 @@ class InklingModel {
         gpu::Options opt;
         opt.ctx = gpu_config.ctx; opt.chunk = gpu_config.chunk; opt.reserve_mb = gpu_config.reserve_mb;
 opt.host_experts = gpu_config.host_experts; opt.host_head = gpu_config.host_head; opt.half_window = gpu_config.half_window;
-        opt.host_tokens = gpu_config.host_tokens; opt.pin_experts = gpu_config.pin_experts;
+        opt.host_tokens = gpu_config.host_tokens; opt.host_share = gpu_config.host_share; opt.pin_experts = gpu_config.pin_experts;
         gpu::Host host;
         host.parallel = [&pool](int n, const std::function<void(int, int)>& fn) { pool.parallel_for(0, n, fn); };
 #ifdef INKLING_HOST_EXPERTS
         host.experts = [&pool](const gpu::HostJob* jobs, int n) { host::run_experts(jobs, n, pool); };
+        host.batches = [&pool](const gpu::HostBatch* jobs, int n) { host::run_batches(jobs, n, pool); };
+        host.threads = pool.size();
         const uint16_t* head = reinterpret_cast<const uint16_t*>(unembed_w_);
         host.head = [&pool, head](const float* x, int n, float* logits) { host::run_head(head, x, n, logits, UNPADDED_VOCAB, pool); };
 #endif
@@ -855,6 +857,17 @@ public:
     }
     // Directly after forward_draft: keeps only the tokens before position len.
     void rewind(InferenceState& st, int len) const { gpu_->rewind(len); st.pos = len; }
+    bool attach_mtp(const gpu::MtpDesc& d) const { return gpu_ && gpu_->attach_mtp(d); }
+    bool has_mtp() const { return gpu_ && gpu_->has_mtp(); }
+    void mtp_reset() const { if (gpu_) gpu_->mtp_reset(); }
+    void mtp_commit(int start_pos, int count) const { if (gpu_) gpu_->mtp_commit(start_pos, count); }
+    void mtp_draft(int anchor_tok, int anchor_pos, int k_spec, int* out_ids) const {
+        std::vector<float> raw(HIDDEN_SIZE), emb(HIDDEN_SIZE);
+        const uint16_t* row = embed_w_ + size_t(anchor_tok) * HIDDEN_SIZE;
+        for (int i = 0; i < HIDDEN_SIZE; ++i) raw[size_t(i)] = bf16(row[i]);
+        rms_norm(raw.data(), embed_norm_w_, emb.data(), HIDDEN_SIZE, RMS_EPS);
+        gpu_->mtp_draft(emb.data(), anchor_tok, anchor_pos, k_spec, out_ids);
+    }
     std::string gpu_summary() const {
         if (!gpu_) return "";
         const auto s = gpu_->stats();

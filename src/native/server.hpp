@@ -630,7 +630,7 @@ class HttpServer {
         }
         if (method == "GET" && path == "/v1/models") {
             send_http_json(client, 200, "OK",
-                R"({"object":"list","data":[{"id":"inkling-2-mini","object":"model","owned_by":"local","prefill":true,"context_length":)" +
+                R"({"object":"list","data":[{"id":"inkling-2-mini","object":"model","owned_by":"local","prefill":true,"continue_final_message":true,"context_length":)" +
                     std::to_string(gpu_config.ctx) + "}]}");
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
             char logbuf[256];
@@ -673,7 +673,42 @@ class HttpServer {
             if (const auto* tp = req_json.get("top_p"); tp && tp->is_number()) top_p = float(tp->as_number());
             if (const auto* st = req_json.get("stream"); st && st->is_bool()) streaming = st->as_bool();
 
-            std::string formatted = apply_chat_template(*msgs, tools, effort, true);
+            const auto* cont_flag = req_json.get("continue_final_message");
+            bool continue_final = cont_flag && cont_flag->is_bool() && cont_flag->as_bool() &&
+                                  !msgs->arr_val.empty();
+            std::string continue_mode;
+            std::string formatted;
+            if (continue_final) {
+                const auto& last_msg = msgs->arr_val.back();
+                const auto* role_v = last_msg.get("role");
+                const bool is_assistant = role_v && role_v->is_string() && role_v->as_string() == "assistant";
+                const auto* tc_v = last_msg.get("tool_calls");
+                const bool has_calls = tc_v && tc_v->is_array() && !tc_v->arr_val.empty();
+                if (!is_assistant || has_calls) {
+                    continue_final = false;
+                } else {
+                    minijson::Value prefix_msgs;
+                    prefix_msgs.type = minijson::Type::Array;
+                    for (size_t i = 0; i + 1 < msgs->arr_val.size(); ++i) prefix_msgs.push_back(msgs->arr_val[i]);
+                    formatted = apply_chat_template(prefix_msgs, tools, effort, false);
+                    std::string reasoning, content;
+                    if (const auto* rv = last_msg.get("reasoning_content"); rv && rv->is_string()) reasoning = rv->as_string();
+                    if (const auto* cv = last_msg.get("content"); cv && cv->is_string()) content = cv->as_string();
+                    if (!content.empty()) {
+                        if (!reasoning.empty()) formatted += "<|message_model|><|content_thinking|>" + reasoning + "<|end_message|>";
+                        formatted += "<|message_model|><|content_text|>" + content;
+                        continue_mode = "content";
+                    } else if (!reasoning.empty()) {
+                        formatted += "<|message_model|><|content_thinking|>" + reasoning;
+                        continue_mode = "reasoning_content";
+                    } else {
+                        continue_final = false;
+                    }
+                }
+            }
+            if (!continue_final) {
+                formatted = apply_chat_template(*msgs, tools, effort, true);
+            }
             const auto* partial = prefill_only ? req_json.get("partial_user") : nullptr;
             const bool unfinished = partial && partial->is_string() && !partial->as_string().empty();
             if (unfinished) formatted += "<|message_user|><|content_text|>" + partial->as_string();
@@ -867,7 +902,7 @@ class HttpServer {
 
             std::string raw_out;
             std::string content_acc, thinking_acc;
-            std::string mode; // "content" or "reasoning_content" or ""
+            std::string mode = continue_final ? continue_mode : std::string{}; // "content" or "reasoning_content" or ""
             std::vector<int> mode_ids;
             std::string mode_sent;
             int gen_count = 0;

@@ -13,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -158,6 +159,7 @@ class Tools:
         self._background: list[int] = []  # process groups that outlived their command
         self._outputs: list[str] = []
         self.undo_log: list[tuple[Path, bytes | None, bytes]] = []  # path, bytes before (None: new file), bytes after
+        self.stop_event: threading.Event | None = None
 
     # ---- paths ----
     def _path(self, raw: Any, *, write: bool = False) -> Path:
@@ -428,6 +430,8 @@ class Tools:
 
             try:
                 while True:
+                    if self.stop_event is not None and self.stop_event.is_set():
+                        raise KeyboardInterrupt
                     try:
                         proc.wait(0.05)
                         break

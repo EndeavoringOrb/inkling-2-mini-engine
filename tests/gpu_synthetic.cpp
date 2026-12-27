@@ -73,11 +73,13 @@ int main() {
         gpu::Host host;
         host.parallel = [&](int n, const std::function<void(int, int)>& fn) { pool.parallel_for(0, n, fn); };
         host.experts = [&](const gpu::HostJob* j, int n) { host::run_experts(j, n, pool); };
+        host.batches = [&](const gpu::HostBatch* j, int n) { host::run_batches(j, n, pool); };
+        host.threads = pool.size();
         host.head = [&](const float* in, int n, float* out) { host::run_head(dense.data(), in, n, out, UNPADDED_VOCAB, pool); };
         auto open = [&](bool on) {
             gpu::Options o;
             o.ctx = 4096; o.chunk = 64; o.reserve_mb = on ? 5950 : 4750; // so few cache slots that most experts have to be copied or computed on the CPU
-            o.host_experts = o.host_head = o.half_window = on;
+            o.host_experts = o.host_head = o.half_window = on; o.host_share = on ? 100 : 0;
             return gpu::Backend::create(md, o, host);
         };
         const size_t V = UNPADDED_VOCAB;

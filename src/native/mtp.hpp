@@ -760,6 +760,43 @@ public:
         store_context_kv(ms.verify_feats.data(), start_pos, committed, ms, pool);
         return committed;
     }
+
+#ifdef INKLING_CUDA
+    gpu::MtpDesc gpu_desc() const {
+        gpu::MtpDesc d{};
+        for (int i = 0; i < MTP_NUM_LAYERS; ++i) {
+            const auto& lw = layers_[i];
+            auto& out = d.layers[i];
+            out.is_local = lw.is_local;
+            out.dflare_norm = lw.dflare_norm_w;
+            out.input_norm = lw.input_layernorm_w;
+            out.post_attn_norm = lw.post_attention_layernorm_w;
+            out.q_norm = lw.q_norm_w;
+            out.k_norm = lw.k_norm_w;
+            out.k_norm_ctx = lw.k_norm_ctx_w;
+            out.q_proj = lw.q_proj;
+            out.k_proj = lw.k_proj;
+            out.v_proj = lw.v_proj;
+            out.k_proj_ctx = lw.k_proj_ctx;
+            out.v_proj_ctx = lw.v_proj_ctx;
+            out.o_proj = lw.o_proj;
+            out.gate_proj = lw.gate_proj;
+            out.up_proj = lw.up_proj;
+            out.down_proj = lw.down_proj;
+        }
+        d.fuse_alpha = fuse_alpha_;
+        d.mask_embed = mask_embed_.data();
+        d.norm = norm_w_;
+        d.markov_dflare_norm = markov_dflare_norm_w_;
+        d.rnn_proj_state = rnn_proj_state_w_.data();
+        d.rnn_proj_ctx = rnn_proj_ctx_w_.data();
+        d.rnn_proj_bias = rnn_proj_bias_.data();
+        d.fold_weight = fold_weight_bf16_.data();
+        d.fold_bias = fold_bias_.data();
+        d.markov_w1 = markov_w1_;
+        return d;
+    }
+#endif
 };
 
 } // namespace inkling

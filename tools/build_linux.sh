@@ -15,7 +15,7 @@ fi
 nice -n 10 "${CXX:-g++}" "${flags[@]}" -c src/native/main.cpp -o "$BUILD/main.o" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 if [[ ${CUDA:-1} == 1 ]]; then
-    "${CXX:-g++}" "$BUILD/main.o" "$BUILD/backend.o" -o "$OUT" ${CUDA_LIB:+-L"$CUDA_LIB" "-Wl,-rpath,$CUDA_LIB"} -lcublas -lcudart -lpthread
+    "${CXX:-g++}" "$BUILD/main.o" "$BUILD/backend.o" -o "$OUT" ${CUDA_LIB:+-L"$CUDA_LIB" "-Wl,-rpath,$CUDA_LIB"} -lcublas -lcudart -lpthread -ldl
 else
     "${CXX:-g++}" "$BUILD/main.o" -o "$OUT" -lpthread
 fi

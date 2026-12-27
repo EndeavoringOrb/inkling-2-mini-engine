@@ -489,6 +489,237 @@ class AheadTest(unittest.TestCase):
                 self.assertEqual("partial_user" in s.warmed[-1], prefill)
 
 
+class SlowFakeServer:
+    """Streams chunks with a delay so Escape / cancel() interruption can be tested deterministically."""
+
+    def __init__(self, script, model=None, chunk_delay=0.04):
+        self.script, self.requests = list(script), []
+        self.model = {"id": "m", "continue_final_message": True, **(model or {})}
+        self.chunk_delay = chunk_delay
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+
+            def do_GET(self):
+                self.send_response(200); self.end_headers()
+                self.wfile.write(json.dumps({"data": [outer.model]}).encode())
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path.endswith("/prefill") or body.get("max_tokens") == 1:
+                    self.send_response(200); self.end_headers(); self.wfile.write(b"{}"); return
+                outer.requests.append(body)
+                step = outer.script.pop(0)
+                self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+                finish = "stop"
+                if isinstance(step, tuple) and step[0] == "finish":
+                    finish, deltas = step[1], step[2]
+                else:
+                    deltas = step
+                try:
+                    for delta in deltas:
+                        self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": delta}]}).encode() + b"\n\n")
+                        self.wfile.flush()
+                        time.sleep(outer.chunk_delay)
+                    self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": finish}]}).encode() + b"\n\n")
+                    self.wfile.write(b"data: " + json.dumps({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": len(deltas)}}).encode() + b"\n\n")
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_port}/v1"
+
+    def __enter__(self): return self
+    def __exit__(self, *a): self.httpd.shutdown(); self.httpd.server_close()
+
+
+class ContinueTest(Workspace):
+    def test_client_cancel_aborts_in_flight_stream(self):
+        deltas = [{"content": f"w{i} "} for i in range(40)]
+        with SlowFakeServer([deltas], chunk_delay=0.05) as s:
+            c = Client(s.url)
+            c.models()
+            self.assertTrue(c.info.continue_final)
+            seen = []
+
+            def cancel_soon():
+                time.sleep(0.18)
+                c.cancel()
+
+            threading.Thread(target=cancel_soon, daemon=True).start()
+            r = c.chat([{"role": "user", "content": "hi"}], [], max_tokens=100, temperature=0, effort="low",
+                       on_delta=lambda k, t: seen.append(t))
+            self.assertTrue(r.interrupted)
+            self.assertTrue(r.message["content"])
+            self.assertLess(len(seen), 40)
+
+    def test_continue_merges_reasoning_and_content_seamlessly(self):
+        script = [
+            [{"reasoning_content": "step1 "}, {"reasoning_content": "step2 "}, {"reasoning_content": "step3 "}],
+            [{"reasoning_content": "step4."}, {"content": "Final answer."}],
+        ]
+        with SlowFakeServer(script, chunk_delay=0.0) as s:
+            c = Client(s.url)
+            c.models()
+            ag = Agent(c, self.tools, Silent(), Settings())
+            ag.stop_event.clear()
+
+            # Simulate interrupt after first reasoning chunk arrives
+            seen_r = []
+            def on_delta(k, t):
+                if k == "reasoning":
+                    seen_r.append(t)
+                    if len(seen_r) == 2:
+                        ag.interrupt()
+            ag.view = mock.Mock(delta=on_delta, reply=lambda r: None, tool_start=lambda *a: None, tool_end=lambda *a: None, notice=lambda *a: None)
+            self.assertEqual(ag.send("think carefully"), "interrupted")
+            self.assertIsNotNone(ag.pending_interrupted)
+            self.assertEqual(ag.pending_interrupted["reasoning_content"], "step1 step2 ")
+            self.assertNotIn("interrupted", json.dumps(ag.messages))
+
+            # Continue seamlessly: must send continue_final_message=True and NO fake user message
+            ag.view = Silent()
+            self.assertEqual(ag.continue_turn(), "done")
+            self.assertIsNone(ag.pending_interrupted)
+            self.assertTrue(s.requests[1].get("continue_final_message"))
+            self.assertEqual(s.requests[1]["messages"][-1], {"role": "assistant", "reasoning_content": "step1 step2 ", "content": None})
+            self.assertEqual(ag.messages[-1], {"role": "assistant", "reasoning_content": "step1 step2 step4.", "content": "Final answer."})
+            self.assertEqual([m["role"] for m in ag.messages], ["system", "user", "assistant"])
+
+    def test_continue_twice_and_new_message_finalizes_interrupted(self):
+        script = [
+            [{"content": "A"}, {"content": "B"}, {"content": "C"}],
+            [{"content": "D"}, {"content": "E"}],
+            [{"content": "F"}],
+            [{"content": "X"}, {"content": "Y"}],
+            [{"content": "new reply"}],
+        ]
+        with SlowFakeServer(script, chunk_delay=0.0) as s:
+            c = Client(s.url)
+            c.models()
+            ag = Agent(c, self.tools, Silent(), Settings())
+            def interrupt_on(target):
+                def on_delta(k, t):
+                    if t == target:
+                        ag.interrupt()
+                ag.view = mock.Mock(delta=on_delta, reply=lambda r: None, tool_start=lambda *a: None, tool_end=lambda *a: None, notice=lambda *a: None)
+
+            interrupt_on("A")
+            self.assertEqual(ag.send("go"), "interrupted")
+            interrupt_on("D")
+            self.assertEqual(ag.continue_turn(), "interrupted")
+            self.assertEqual(ag.pending_interrupted["content"], "AD")
+            ag.view = Silent()
+            self.assertEqual(ag.continue_turn(), "done")
+            self.assertEqual(ag.messages[-1]["content"], "ADF")
+
+            # Interrupt then send a NEW user message instead of /continue
+            interrupt_on("X")
+            self.assertEqual(ag.send("second"), "interrupted")
+            ag.view = Silent()
+            self.assertEqual(ag.send("never mind"), "done")
+            self.assertIn("[interrupted by the person]", ag.messages[-3]["content"])
+            self.assertEqual(ag.messages[-1]["content"], "new reply")
+
+    def test_continue_after_length_and_steps(self):
+        script = [
+            ("finish", "length", [{"content": "First half "}]),
+            [{"content": "second half."}],
+            [tool("list_files", {})][0],
+            [{"content": "done after step"}],
+        ]
+        with SlowFakeServer(script, chunk_delay=0.0) as s:
+            c = Client(s.url)
+            c.models()
+            ag = Agent(c, self.tools, Silent(), Settings(max_steps=1))
+            self.assertEqual(ag.send("write long"), "length")
+            self.assertEqual(ag.continue_turn(), "done")
+            self.assertTrue(s.requests[1].get("continue_final_message"))
+            self.assertEqual(ag.messages[-1]["content"], "First half second half.")
+            self.assertEqual([m["role"] for m in ag.messages], ["system", "user", "assistant"])
+
+            self.assertEqual(ag.send("list"), "steps")
+            self.assertEqual(ag.continue_turn(), "done")
+            self.assertEqual(ag.messages[-1]["content"], "done after step")
+            self.assertNotIn({"role": "user", "content": "continue"}, ag.messages)
+
+    def test_continue_across_session_resume(self):
+        log_dir = self.root.parent / "log"
+        script = [
+            [{"reasoning_content": "partial thought "}, {"reasoning_content": "ignored"}],
+            [{"reasoning_content": "finished thought."}, {"content": "Resumed answer."}],
+        ]
+        with SlowFakeServer(script, chunk_delay=0.0) as s:
+            c = Client(s.url)
+            c.models()
+            log = cli.SessionLog(log_dir, self.root, enabled=True)
+            ag = Agent(c, self.tools, Silent(), Settings(), log.write)
+            def on_delta(k, t):
+                if t == "partial thought ":
+                    ag.interrupt()
+            ag.view = mock.Mock(delta=on_delta, reply=lambda r: None, tool_start=lambda *a: None, tool_end=lambda *a: None, notice=lambda *a: None)
+            self.assertEqual(ag.send("question"), "interrupted")
+            log.close()
+
+            # Resume in CLI and issue /continue
+            out = io.StringIO()
+            with mock.patch("sys.stdin", io.StringIO("/continue\n/quit\n")), contextlib.redirect_stdout(out):
+                code = cli.main(["-C", str(self.root), "--url", s.url, "--log-dir", str(log_dir), "--no-sandbox", "--resume"])
+            self.assertEqual(code, 0)
+            self.assertIn("Resumed answer.", out.getvalue())
+            self.assertTrue(s.requests[-1].get("continue_final_message"))
+            self.assertEqual(s.requests[-1]["messages"][-1]["reasoning_content"], "partial thought ")
+
+
+class HistoryTest(Workspace):
+    def test_new_preserves_chats_history_and_resume_by_index_and_id(self):
+        log_dir = self.root.parent / "log"
+        other_ws = self.root.parent / "other"
+        other_ws.mkdir()
+
+        def run_cli(ws, typed, *args):
+            out = io.StringIO()
+            with mock.patch("sys.stdin", io.StringIO(typed)), contextlib.redirect_stdout(out):
+                code = cli.main(["-C", str(ws), "--url", s.url, "--log-dir", str(log_dir), "--no-sandbox", *args])
+            return code, out.getvalue()
+
+        with FakeServer([[{"content": "ans1"}], [{"content": "ans2"}], [{"content": "other"}], [{"content": "ans1-more"}]]) as s:
+            code, out = run_cli(self.root, "first chat topic\n/new\nsecond chat topic\n/history\n/quit\n")
+            self.assertEqual(code, 0)
+            self.assertIn("first chat topic", out)
+            self.assertIn("second chat topic", out)
+            files = sorted(log_dir.glob("*.jsonl"))
+            self.assertEqual(len(files), 2)
+
+            # Another workspace chat shows up only with /history all
+            run_cli(other_ws, "elsewhere task\n/quit\n")
+            _, out_hist = run_cli(self.root, "", "--history")
+            self.assertIn("first chat topic", out_hist)
+            self.assertIn("second chat topic", out_hist)
+            self.assertNotIn("elsewhere task", out_hist)
+
+            _, out_all = run_cli(self.root, "/history all\n/quit\n")
+            self.assertIn("elsewhere task", out_all)
+
+            # Resume #2 (first chat topic) and verify it appends to the SAME file without creating a new one
+            before_count = len(list(log_dir.glob("*.jsonl")))
+            _, out_res = run_cli(self.root, "/resume 2\nfollow up\n/quit\n")
+            self.assertIn("ans1", out_res)
+            self.assertIn("ans1-more", out_res)
+            self.assertEqual(len(list(log_dir.glob("*.jsonl"))), before_count)
+            self.assertEqual(s.requests[-1]["messages"][1]["content"], "first chat topic")
+
+            # Resume via --resume-id prefix
+            target_id = files[0].stem
+            _, out_id = run_cli(self.root, "/quit\n", "--resume-id", target_id)
+            self.assertIn("resumed", out_id)
+            self.assertIn("ans1-more", out_id)
+
+
 @unittest.skipIf(os.name == "nt", "needs a pseudo-terminal")
 class TypingTest(Workspace):
     """The real program in a real terminal: keys, pastes and what the server gets meanwhile."""
@@ -569,6 +800,52 @@ class TypingTest(Workspace):
             self.assertTrue(s.warmed[-1]["partial_user"].startswith("please look at @f.py"))
             self.keys(b"it does\r")
             self.see(b"done")
+            self.keys(b"/quit\r")
+
+    def test_shift_enter_inserts_newline_and_echoes_sent_message(self):
+        with FakeServer([[{"content": "got multiline"}]]) as s:
+            self.start(s)
+            # Kitty Shift+Enter, xterm modifyOtherKeys Shift+Enter, Alt+Enter
+            self.keys(b"line1\x1b[13;2uline2\x1b[27;2;13~line3\x1b\rline4\r")
+            self.see(b"got multiline")
+            self.assertEqual(s.requests[0]["messages"][-1]["content"], "line1\nline2\nline3\nline4")
+            # The sent message is echoed into the transcript area separately from the composer
+            self.assertIn(b"line1", self.screen)
+            self.assertIn(b"line4", self.screen)
+            self.keys(b"/quit\r")
+
+    def test_escape_interrupts_and_ignores_ssh_sequences(self):
+        long_reply = [{"content": f"tok{i} "} for i in range(120)]
+        with SlowFakeServer([long_reply, [{"content": "CONTINUED"}], long_reply], chunk_delay=0.04) as s:
+            self.start(s)
+            self.keys(b"stream please\r")
+            self.see(b"tok1 ")
+            # Stray arrow, focus event, and split SSH-style escape sequence must NOT interrupt
+            os.write(self.fd, b"\x1b[A")
+            time.sleep(0.05)
+            os.write(self.fd, b"\x1b[I")
+            time.sleep(0.05)
+            os.write(self.fd, b"\x1b")
+            time.sleep(0.03)
+            os.write(self.fd, b"[A")
+            time.sleep(0.18)
+            self.assertNotIn(b"stopped", self.screen)
+            # Standalone Escape interrupts cleanly
+            os.write(self.fd, b"\x1b")
+            self.see(b"stopped")
+            self.assertIn(b"/continue", self.screen)
+
+            # /continue resumes seamlessly with continue_final_message=True
+            self.keys(b"/continue\r")
+            self.see(b"CONTINUED")
+            self.see(b"> ")
+            self.assertTrue(s.requests[1].get("continue_final_message"))
+
+            # Kitty disambiguated Escape (\x1b[27u) also interrupts cleanly
+            self.keys(b"second stream\r")
+            self.see(b"tok1 ")
+            os.write(self.fd, b"\x1b[27u")
+            self.see(b"stopped")
             self.keys(b"/quit\r")
 
 

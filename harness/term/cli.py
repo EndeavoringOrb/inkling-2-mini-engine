@@ -7,18 +7,20 @@ import os
 import re
 import sys
 import time
-from contextlib import suppress
+from contextlib import nullcontext, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .agent import Agent, Settings, instructions_cut, past_of
+from .agent import Agent, Settings, instructions_cut, past_of, text_of
 from .ahead import Ahead, settled
 from .client import Client, Reply, ServerError
 from .sandbox import SandboxError, SrtSandbox
 from .tools import IMAGES, SCHEMAS, Decision, Past, Request, Result, ToolError, Tools, image_part, matches_prefix, suggest_prefix
+from .tui import Screen, can_use_tui
 
 try:
-    import readline  # line editing and history for input()
+    import readline  # line editing and history for input() in plain mode
 except ImportError:  # Windows: the console has its own
     readline = None  # type: ignore[assignment]
 try:
@@ -27,9 +29,15 @@ try:
 except ImportError:
     termios = None  # type: ignore[assignment]
 
-HELP = """Type a task and press Enter. End a line with \\ to go on in the next line; pasted lines stay together. Ctrl-C stops the model or a command.
-  @path           adds a file or an image to the message; @path:10-60 only these lines (Tab completes the path)
-  /new            start a new conversation
+SLASH_COMMANDS = ("/help", "/new", "/continue", "/history", "/resume", "/compact", "/undo", "/stats", "/allow", "/effort", "/quit")
+
+HELP = """Enter sends your message. Shift+Enter (or Alt+Enter, or trailing \\) inserts a new line; pasted lines stay together.
+Press Esc (or Ctrl-C) to interrupt a response or running command.
+  @path           adds a file or an image to the message; @path:10-60 only these lines (Tab completes paths and /commands)
+  /continue       continue an interrupted or cut-off response seamlessly from where it stopped
+  /history [all]  list saved chats for this project (or all projects)
+  /resume [N|ID]  resume the latest chat, or chat #N / ID prefix from /history
+  /new            start a new conversation (previous chat stays saved in /history)
   /compact        replace the conversation by a summary (frees context; the model can still search the exact words)
   /compact WHEN   when to do that by itself: a number of tokens (32000 or 32k), "5 turns", "full" (only when it has to) or "manual"
   /undo           take back the last edit of this session
@@ -49,13 +57,22 @@ def safe(text: str) -> str:
 
 
 LIVE_LINES = 40
+MAX_INPUT_HISTORY = 500
 
 
 class Terminal:
-    def __init__(self, color: bool, show_thinking: bool, auto_edits: bool = False, auto_commands: bool = False) -> None:
+    def __init__(
+        self,
+        color: bool,
+        show_thinking: bool,
+        auto_edits: bool = False,
+        auto_commands: bool = False,
+        screen: Screen | None = None,
+    ) -> None:
         self.color, self.show_thinking = color, show_thinking
         self.auto_edits = auto_edits
         self.auto_commands = auto_commands
+        self.screen = screen
         self.commands: set[str] = set()
         self.prefixes: list[str] = []
         self._live = [0, ""]  # lines shown of the running command, unfinished line
@@ -66,8 +83,59 @@ class Terminal:
         return f"\x1b[{code}m{text}\x1b[0m" if self.color and text else text
 
     def out(self, text: str = "", end: str = "\n") -> None:
-        sys.stdout.write(text + end)
-        sys.stdout.flush()
+        chunk = text + end
+        if self.screen is not None:
+            self.screen.write(chunk)
+        else:
+            sys.stdout.write(chunk)
+            sys.stdout.flush()
+
+    def echo_user(self, text: str) -> None:
+        """Show the exact sent message in the message display area, separate from the composer."""
+        if self.screen is not None:
+            self.screen.echo_user(text)
+
+    def show_replay(self, messages: list[dict[str, Any]], pending_interrupted: dict[str, Any] | None = None) -> None:
+        """Display a compact transcript of a resumed conversation."""
+        visible = [m for m in messages if m.get("role") != "system"]
+        if not visible and not pending_interrupted:
+            return
+        self.out(self.paint("2", "─── resumed conversation ───"))
+        # Show the last 20 entries to keep resume snappy for very long chats
+        shown = visible[-20:]
+        if len(visible) > len(shown):
+            self.out(self.paint("2", f"... ({len(visible) - len(shown)} earlier entries omitted; still in context)"))
+        for m in shown:
+            role = m.get("role")
+            if role == "user":
+                text = safe(text_of(m.get("content")))
+                if self.screen is not None:
+                    self.screen.echo_user(text)
+                else:
+                    bar = self.paint("1;34", "┃ ") if self.color else "> "
+                    for line in text.split("\n"):
+                        self.out(bar + line)
+            elif role == "assistant":
+                content = m.get("content")
+                if self.show_thinking and m.get("reasoning_content"):
+                    self.out(self.paint("2", safe(str(m["reasoning_content"]))[:600]))
+                if content:
+                    self.out(safe(str(content)))
+                for c in m.get("tool_calls") or []:
+                    fn = c.get("function") or {}
+                    self.tool_start(str(fn.get("name") or ""), str(fn.get("arguments") or ""))
+            elif role == "tool":
+                name = str(m.get("name") or "tool")
+                first = safe(text_of(m.get("content"))).splitlines()
+                summary = first[0][:120] if first else ""
+                self.out(self.paint("2", f"  ({name}: {summary})"))
+        if pending_interrupted:
+            if self.show_thinking and pending_interrupted.get("reasoning_content"):
+                self.out(self.paint("2", safe(str(pending_interrupted["reasoning_content"]))[:600]))
+            if pending_interrupted.get("content"):
+                self.out(safe(str(pending_interrupted["content"])))
+            self.out(self.paint("33", "[last response was interrupted — type /continue to resume seamlessly]"))
+        self.out(self.paint("2", "────────────────────────────"))
 
     # ---- agent.View ----
     def delta(self, kind: str, text: str) -> None:
@@ -91,7 +159,7 @@ class Terminal:
             self.out()
         self._kind = ""
         if reply.interrupted:
-            self.out(self.paint("33", "stopped"))
+            self.out(self.paint("33", "stopped — /continue resumes from here"))
             return
         if reply.write_s:
             speed = f"first token {reply.first_token_s:.1f} s, {(reply.completion_tokens - 1) / reply.write_s:.1f} tok/s"
@@ -160,34 +228,41 @@ class Terminal:
         prefix = suggest_prefix(req.body) if req.kind == "command" else None
         keys = f"y/n/a, p = always \"{safe(prefix)}\"" if prefix else "y/n/a"
         discard_typed()  # what was typed before the question was visible is not an answer to it
-        while True:
-            try:
-                answer = read_line(f"Allow? [{keys}, or say what to do instead] ", remember=False).strip()
-            except EOFError:
-                self.out("no answer: rejected")
-                return Decision(False, "nobody is there to approve this")
-            low = answer.lower()
-            if "\n" in answer:  # pasted text never approves anything
-                return Decision(False, answer)
-            if low in ("y", "yes"):
-                return Decision(True)
-            if low in ("n", "no"):
-                return Decision(False)
-            if low in ("a", "always"):
-                if req.kind == "edit":
-                    self.auto_edits = True
-                else:
-                    self.commands.add(req.body)
-                return Decision(True)
-            if req.kind == "command" and (low == "p" or low.startswith("p ")):
-                wanted = answer[2:].strip() or prefix
-                if wanted and matches_prefix(req.body, wanted):
-                    self.prefixes.append(wanted)
+        prompt = f"Allow? [{keys}, or say what to do instead] "
+        pause = self.screen.pause_watch() if self.screen is not None else nullcontext()
+        with pause:
+            while True:
+                try:
+                    if self.screen is not None:
+                        self.out(self.paint("1", prompt))
+                        answer = self.screen.read_input("allow> ", remember=False).strip()
+                    else:
+                        answer = read_line(prompt, remember=False).strip()
+                except EOFError:
+                    self.out("no answer: rejected")
+                    return Decision(False, "nobody is there to approve this")
+                low = answer.lower()
+                if "\n" in answer:  # pasted text never approves anything
+                    return Decision(False, answer)
+                if low in ("y", "yes"):
                     return Decision(True)
-                self.out("that is not the beginning of this command" if wanted else "this command has no usable beginning (it is several commands, or uses the shell)")
-                continue
-            if len(answer) > 2:
-                return Decision(False, answer)
+                if low in ("n", "no"):
+                    return Decision(False)
+                if low in ("a", "always"):
+                    if req.kind == "edit":
+                        self.auto_edits = True
+                    else:
+                        self.commands.add(req.body)
+                    return Decision(True)
+                if req.kind == "command" and (low == "p" or low.startswith("p ")):
+                    wanted = answer[2:].strip() or prefix
+                    if wanted and matches_prefix(req.body, wanted):
+                        self.prefixes.append(wanted)
+                        return Decision(True)
+                    self.out("that is not the beginning of this command" if wanted else "this command has no usable beginning (it is several commands, or uses the shell)")
+                    continue
+                if len(answer) > 2:
+                    return Decision(False, answer)
 
 
 def discard_typed() -> None:
@@ -267,6 +342,22 @@ def content_of(text: str, tools: Tools, complain: Any = None) -> str | list[dict
     return files + [{"type": "text", "text": text}] if files else text
 
 
+def make_completer(root: Path):
+    def matches(word: str) -> list[str]:
+        if word.startswith("/"):
+            return [c for c in SLASH_COMMANDS if c.startswith(word)]
+        if not word.startswith("@"):
+            return []
+        folder, _, start = word[1:].rpartition("/")
+        try:
+            names = sorted(e.name + ("/" if e.is_dir() else "") for e in os.scandir(root / folder) if e.name.startswith(start) and e.name != ".git")
+        except OSError:
+            return []
+        return [f"@{folder + '/' if folder else ''}{n}" for n in names]
+
+    return matches
+
+
 class Typing:
     """While input() waits, looks at the unfinished line a few times a second and lets the server read what is settled."""
 
@@ -289,13 +380,16 @@ class Typing:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, self._old)
 
-    def look(self) -> None:
+    def look_text(self, text: str) -> None:
         with suppress(Exception):  # never disturb typing
-            text = self.before + readline.get_line_buffer()
             if text.startswith("/"):
                 return
             stable = settled(text)
             self.agent.read_ahead(attach(stable, self.agent.tools), stable or None)
+
+    def look(self) -> None:
+        with suppress(Exception):  # never disturb typing
+            self.look_text(self.before + readline.get_line_buffer())
 
 
 def setup_readline(root: Path) -> None:
@@ -304,16 +398,11 @@ def setup_readline(root: Path) -> None:
     readline.parse_and_bind("set enable-bracketed-paste on")  # a pasted text is one input, whatever lines it has
     readline.parse_and_bind("tab: complete")
     readline.set_completer_delims(" \t\n")
+    matcher = make_completer(root)
 
     def complete(word: str, state: int) -> str | None:
-        if not word.startswith("@"):
-            return None
-        folder, _, start = word[1:].rpartition("/")
-        try:
-            names = sorted(e.name + ("/" if e.is_dir() else "") for e in os.scandir(root / folder) if e.name.startswith(start) and e.name != ".git")
-        except OSError:
-            return None
-        return f"@{folder + '/' if folder else ''}{names[state]}" if state < len(names) else None
+        hits = matcher(word)
+        return hits[state] if state < len(hits) else None
 
     readline.set_completer(complete)
 
@@ -363,6 +452,84 @@ def read_task(prompt: str, typing: Any = None) -> str:
         lines.append(line[:-1])
 
 
+# ---- session logs & chat history ----
+@dataclass
+class SessionInfo:
+    path: Path
+    session_id: str
+    workspace: str
+    mtime: float
+    message_count: int
+    preview: str
+    interrupted: bool = False
+
+
+class SessionLog:
+    """Manages one active JSONL session file at a time, created lazily on first message."""
+
+    def __init__(self, folder: Path, root: Path, enabled: bool = True) -> None:
+        self.folder = folder
+        self.root = root
+        self.enabled = enabled
+        self.path: Path | None = None
+        self._fh: Any = None
+        self._has_user_msg = False
+        self._buffered: list[dict[str, Any]] = []
+
+    def _ensure_open(self) -> None:
+        if not self.enabled or self._fh is not None:
+            return
+        self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.path = self.folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10**9:09d}.jsonl"
+        self._fh = os.fdopen(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8")
+        self._fh.write(json.dumps({"workspace": str(self.root)}, ensure_ascii=False) + "\n")
+        for old_entry in self._buffered:
+            self._fh.write(json.dumps(old_entry, ensure_ascii=False) + "\n")
+        self._buffered.clear()
+        self._fh.flush()
+
+    def write(self, entry: dict[str, Any]) -> None:
+        if not self.enabled:
+            return
+        msg = entry.get("message")
+        if msg and msg.get("role") == "user":
+            self._has_user_msg = True
+        if not self._has_user_msg and self._fh is None:
+            # Delay creating the file until a real message is logged (prevents empty session files)
+            if not (entry.get("compacted") or entry.get("interrupted")):
+                if entry.get("new"):
+                    self._buffered.clear()
+                self._buffered.append(entry)
+                return
+        self._ensure_open()
+        assert self._fh is not None
+        self._fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        self._fh.flush()
+
+    def switch_to_file(self, path: Path) -> None:
+        """Append future entries to an existing session file."""
+        self.close()
+        self._buffered.clear()
+        if not self.enabled:
+            return
+        self.path = path
+        self._has_user_msg = True
+        self._fh = os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND), "a", encoding="utf-8")
+
+    def switch_to_new(self) -> None:
+        """Close the current session (preserving it on disk) and start a fresh one lazily."""
+        self.close()
+        self.path = None
+        self._has_user_msg = False
+        self._buffered.clear()
+
+    def close(self) -> None:
+        if self._fh is not None:
+            with suppress(OSError):
+                self._fh.close()
+            self._fh = None
+
+
 def open_log(folder: Path, root: Path):
     """One JSON-lines file per session, readable by this user only. Returns (write, path)."""
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -377,39 +544,159 @@ def open_log(folder: Path, root: Path):
     return write, path
 
 
-def load_log(folder: Path, root: Path) -> tuple[list[dict[str, Any]], list[Past], list[dict[str, Any]]]:
-    """The newest session of this workspace: its messages since the last summary, all that was said, and the log entries to carry over."""
+def _parse_session_file(path: Path) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return entries
+    for line in raw.splitlines():
+        try:
+            entries.append(json.loads(line))
+        except ValueError:
+            break
+    return entries
+
+
+def list_sessions(folder: Path, root: Path | None = None, limit: int = 30) -> list[SessionInfo]:
+    """List saved chats sorted newest first. If root is given, only chats for that workspace."""
+    if not folder.is_dir():
+        return []
+    found: list[SessionInfo] = []
     for path in sorted(folder.glob("*.jsonl"), reverse=True):
-        entries = []
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                entries.append(json.loads(line))
-            except ValueError:
-                break
-        if not entries or entries[0].get("workspace") != str(root):
+        entries = _parse_session_file(path)
+        if not entries or not isinstance(entries[0], dict) or "workspace" not in entries[0]:
             continue
-        messages: list[dict[str, Any]] = []
-        past: list[Past] = []
-        kept: list[dict[str, Any]] = []
+        ws = str(entries[0].get("workspace") or "")
+        if root is not None and ws != str(root):
+            continue
+        count = 0
+        preview = ""
+        interrupted = False
         for e in entries[1:]:
             if e.get("new"):
-                messages, past, kept = [], [], []
-            if e.get("compacted"):
-                messages = []
-            if e.get("message"):
-                messages.append(e["message"])
-                if e.get("keep", e["message"]["role"] != "system"):
-                    past.append(past_of(e["message"], e.get("full")))
-            if e.get("message") or e.get("compacted"):
-                kept.append(e)
-        # a call whose results were not all written makes the history invalid
-        n = next((i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "assistant"), None)
-        if n is not None and all(m["role"] == "tool" for m in messages[n + 1:]) and len(messages) - 1 - n < len(messages[n].get("tool_calls") or []):
-            drop = len(messages) - n
-            messages, kept = messages[:n], kept[:len(kept) - drop]
-        if len(messages) > 1:
+                count = 0
+                preview = ""
+                interrupted = False
+                continue
+            if e.get("interrupted"):
+                interrupted = True
+                continue
+            msg = e.get("message")
+            if not msg:
+                continue
+            interrupted = False
+            role = msg.get("role")
+            if role != "system":
+                count += 1
+            if role == "user" and not preview and e.get("keep", True):
+                preview = " ".join(safe(text_of(msg.get("content"))).split())[:72]
+        if count == 0 and not interrupted:
+            continue
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        found.append(SessionInfo(path, path.stem, ws, mtime, count, preview or "(summary)", interrupted))
+        if len(found) >= limit:
+            break
+    return found
+
+
+def format_sessions(sessions: list[SessionInfo], show_workspace: bool = False) -> str:
+    if not sessions:
+        return "no saved chats yet"
+    lines = []
+    for idx, s in enumerate(sessions, 1):
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(s.mtime)) if s.mtime else s.session_id[:15]
+        flag = " [interrupted]" if s.interrupted else ""
+        ws = f"  [{Path(s.workspace).name or s.workspace}]" if show_workspace else ""
+        lines.append(f"  {idx:>2}. {when}  {s.session_id}  ({s.message_count} msgs){ws}{flag}  {s.preview}")
+    lines.append("Use /resume N (or --resume-id N / --resume-id ID) to continue one.")
+    return "\n".join(lines)
+
+
+def resolve_session(folder: Path, root: Path, target: str, include_all: bool = False) -> Path | None:
+    """Resolve 'latest', a 1-based number from list_sessions, or a session ID prefix."""
+    sessions = list_sessions(folder, None if include_all else root, limit=200)
+    t = target.strip()
+    if not t or t == "latest":
+        return sessions[0].path if sessions else None
+    if t.isdigit():
+        idx = int(t)
+        if 1 <= idx <= len(sessions):
+            return sessions[idx - 1].path
+    # Match ID prefix across current project first, then all projects
+    for pool in (sessions, list_sessions(folder, None, limit=200) if not include_all else ()):
+        for s in pool:
+            if s.session_id == t or s.session_id.startswith(t):
+                return s.path
+    return None
+
+
+def load_session(path: Path) -> tuple[list[dict[str, Any]], list[Past], list[dict[str, Any]], int, dict[str, Any] | None]:
+    """Load one session file: (messages, past, kept_entries, turns, pending_interrupted)."""
+    entries = _parse_session_file(path)
+    messages: list[dict[str, Any]] = []
+    past: list[Past] = []
+    kept: list[dict[str, Any]] = []
+    turns = 0
+    pending: dict[str, Any] | None = None
+    for e in entries[1:]:
+        if e.get("new"):
+            messages, past, kept, turns, pending = [], [], [], 0, None
+        if e.get("compacted"):
+            messages, turns, pending = [], 0, None
+        if e.get("pop_last") and messages:
+            messages.pop()
+            if kept and kept[-1].get("message"):
+                kept.pop()
+        if e.get("interrupted"):
+            pending = e["interrupted"]
+        if e.get("message"):
+            pending = None
+            msg = e["message"]
+            messages.append(msg)
+            if e.get("keep", msg["role"] != "system"):
+                past.append(past_of(msg, e.get("full")))
+                if msg["role"] == "user":
+                    turns += 1
+        if e.get("message") or e.get("compacted") or e.get("interrupted") or e.get("pop_last"):
+            kept.append(e)
+    # a call whose results were not all written makes the history invalid
+    n = next((i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "assistant"), None)
+    if n is not None and all(m["role"] == "tool" for m in messages[n + 1:]) and len(messages) - 1 - n < len(messages[n].get("tool_calls") or []):
+        drop = len(messages) - n
+        messages, kept = messages[:n], kept[:max(0, len(kept) - drop)]
+    return messages, past, kept, turns, pending
+
+
+def load_log(folder: Path, root: Path) -> tuple[list[dict[str, Any]], list[Past], list[dict[str, Any]]]:
+    """The newest session of this workspace: its messages since the last summary, all that was said, and the log entries to carry over."""
+    for s in list_sessions(folder, root, limit=50):
+        messages, past, kept, _, pending = load_session(s.path)
+        if len(messages) > 1 or pending:
             return messages, past, kept
     return [], [], []
+
+
+def load_input_history(path: Path) -> list[str]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return [str(x) for x in data if isinstance(x, str)][-MAX_INPUT_HISTORY:]
+    except (OSError, ValueError):
+        return []
+
+
+def save_input_history(path: Path, items: list[str]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        trimmed = items[-MAX_INPUT_HISTORY:]
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(trimmed, fh, ensure_ascii=False)
+    except OSError:
+        pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -430,7 +717,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-sandbox", action="store_true", help="disable the default srt sandbox and ask before edits and commands")
     p.add_argument("--ask", action="store_true", help="ask before edits and commands even inside the sandbox")
     p.add_argument("--show-thinking", action="store_true")
-    p.add_argument("--resume", action="store_true", help="go on with the last session of this project")
+    p.add_argument("--resume", action="store_true", help="go on with the latest saved chat of this project")
+    p.add_argument("--resume-id", metavar="CHAT", help="resume chat #N or ID prefix from --history")
+    p.add_argument("--history", "--chats", action="store_true", help="list saved chats for this project and exit")
     p.add_argument("--no-log", action="store_true", help="do not keep the session on disk")
     p.add_argument("--log-dir", type=Path, default=Path.home() / ".inkling-term" / "sessions")
     p.add_argument("--allow-remote-server", action="store_true", help="accept a --url that is not this machine")
@@ -442,6 +731,10 @@ def main(argv: list[str] | None = None) -> int:
     root = a.workspace.resolve()
     if not root.is_dir():
         p.error(f"{root} is not a folder")
+    if a.history:
+        sessions = list_sessions(a.log_dir, root)
+        print(format_sessions(sessions))
+        return 0
     try:
         compact = parse_compact(a.compact)
     except ValueError as exc:
@@ -459,8 +752,11 @@ def main(argv: list[str] | None = None) -> int:
         except SandboxError as exc:
             print(str(exc), file=sys.stderr)
             return 2
+    color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
     auto = sandbox is not None and not a.ask
-    term = Terminal(sys.stdout.isatty() and "NO_COLOR" not in os.environ, a.show_thinking, a.auto_edits or auto, auto)
+    interactive = not a.task
+    screen = Screen(color=color, complete=make_completer(root)) if (interactive and can_use_tui()) else None
+    term = Terminal(color, a.show_thinking, a.auto_edits or auto, auto, screen=screen)
     try:
         client.models()
     except ServerError as exc:
@@ -473,66 +769,141 @@ def main(argv: list[str] | None = None) -> int:
         if sandbox is not None:
             sandbox.close()
         p.error(f"the context ({context}) must be at least --max-tokens + 4096")
-    old, past, entries = load_log(a.log_dir, root) if a.resume else ([], [], [])
-    write, log_path = (lambda entry: None, None) if a.no_log else open_log(a.log_dir, root)
-    for entry in entries:
-        write(entry)
+
+    old: list[dict[str, Any]] = []
+    past: list[Past] = []
+    turns = 0
+    pending: dict[str, Any] | None = None
+    resumed_path: Path | None = None
+    resume_target = a.resume_id if a.resume_id else ("latest" if a.resume else None)
+    if resume_target is not None:
+        resumed_path = resolve_session(a.log_dir, root, resume_target)
+        if resumed_path is not None:
+            old, past, _, turns, pending = load_session(resumed_path)
+
+    session_log = SessionLog(a.log_dir, root, enabled=not a.no_log)
+    if resumed_path is not None:
+        session_log.switch_to_file(resumed_path)
+
     term.prefixes += a.allow
     tools = Tools(root, term.approve, sandbox=sandbox)
     tools.live = term.live
     settings = Settings(context, *compact, a.max_tokens, a.temperature, a.effort, a.max_steps)
-    agent = Agent(client, tools, term, settings, write, old, past, ahead=Ahead(client, SCHEMAS, not a.no_read_ahead))
-    if a.resume:
-        term.notice(f"resumed {len(old)} messages" if old else "no earlier session of this project; starting a new one")
-    if cut := instructions_cut(root):
-        term.notice(f"{cut} is long: the model gets only its first 6000 characters")
-    if sandbox is not None and sandbox.warning:
-        term.notice(sandbox.warning)
+    agent = Agent(client, tools, term, settings, session_log.write, old, past, ahead=Ahead(client, SCHEMAS, not a.no_read_ahead), turns=turns)
+    if pending:
+        agent.pending_interrupted = pending
+        agent.last_end = "interrupted"
+
+    history_file = a.log_dir.parent / "input_history"
+    if screen is not None:
+        if not a.no_log:
+            screen.history = load_input_history(history_file)
+        screen.start()
+
     try:
-        return converse(a, agent, term, log_path)
+        if resume_target is not None:
+            if resumed_path is not None and (old or pending):
+                term.notice(f"resumed {len(old)} messages from {resumed_path.stem}")
+                if interactive:
+                    term.show_replay(old, pending)
+            else:
+                term.notice(f"no saved chat matching {resume_target!r} for this project; starting a new one")
+        if cut := instructions_cut(root):
+            term.notice(f"{cut} is long: the model gets only its first 6000 characters")
+        if sandbox is not None and sandbox.warning:
+            term.notice(sandbox.warning)
+        return converse(a, agent, term, session_log, history_file)
     finally:
         agent.ahead.stop()
+        if screen is not None:
+            if not a.no_log:
+                save_input_history(history_file, screen.history)
+            screen.close()
+        session_log.close()
         tools.close()
 
 
-def converse(a: argparse.Namespace, agent: Agent, term: Terminal, log_path: Path | None) -> int:
-    def run(text: str) -> str:
+def _status_line(agent: Agent) -> str:
+    s = agent.settings
+    used = f"{agent.used_tokens / 1000:.1f}k" if agent.used_tokens >= 1000 else str(agent.used_tokens)
+    ctx = f"{s.context // 1000}k" if s.context % 1000 == 0 else str(s.context)
+    extra = " · /continue to resume" if agent.can_continue() else ""
+    return f"effort {s.effort} · ctx {used}/{ctx}{extra} · Enter send · Shift+Enter newline · Esc stop · /help"
+
+
+def converse(
+    a: argparse.Namespace,
+    agent: Agent,
+    term: Terminal,
+    session_log: SessionLog,
+    history_file: Path,
+) -> int:
+    def _finish_notice(end: str) -> None:
+        if end == "length":
+            term.notice("the answer hit --max-tokens; type /continue to keep going")
+        elif end == "steps":
+            term.notice(f"stopped after {a.max_steps} model calls; type /continue to keep going")
+        elif end == "full":
+            term.notice("the context is full and summaries are set to manual: use /compact, then /continue")
+
+    def run_send(text: str) -> str:
+        watch = term.screen.interrupt_watch(agent.interrupt) if term.screen is not None else nullcontext()
         try:
-            end = agent.send(content_of(text, agent.tools, term.notice))
+            with watch:
+                end = agent.send(content_of(text, agent.tools, term.notice))
         except ServerError as exc:
             term.notice(f"{exc}\nThe conversation is kept; send a message to try again.")
             return "error"
         except KeyboardInterrupt:
             return "interrupted"
-        if end == "length":
-            term.notice("the answer hit --max-tokens; say 'continue' to go on")
-        elif end == "steps":
-            term.notice(f"stopped after {a.max_steps} model calls; say 'continue' to go on")
-        elif end == "full":
-            term.notice("the context is full and summaries are set to manual: use /compact, then say 'continue'")
+        _finish_notice(end)
+        return end
+
+    def run_continue() -> str:
+        if not agent.can_continue():
+            term.notice("nothing to continue")
+            return "nothing"
+        watch = term.screen.interrupt_watch(agent.interrupt) if term.screen is not None else nullcontext()
+        try:
+            with watch:
+                end = agent.continue_turn()
+        except ServerError as exc:
+            term.notice(f"{exc}\nThe conversation is kept; type /continue to try again.")
+            return "error"
+        except KeyboardInterrupt:
+            return "interrupted"
+        _finish_notice(end)
         return end
 
     if a.task:
-        end = run(" ".join(a.task))
+        end = run_send(" ".join(a.task))
         term.out(term.paint("2", stats(agent)))
         return 0 if end == "done" else 1
 
     settings = agent.settings
-    setup_readline(agent.tools.root)
     typing = Typing(agent)
+    if term.screen is None:
+        setup_readline(agent.tools.root)
     mode = "sandbox on (no internet, read-only .git)" if agent.tools.sandbox is not None else "SANDBOX OFF"
-    term.out(f"{agent.tools.root} with {agent.client.base_url}, context {settings.context} tokens, {mode}. /help shows the commands." + (f" Session file: {log_path}" if log_path else ""))
+    log_note = f" Sessions saved in {a.log_dir}" if not a.no_log else ""
+    term.out(f"{agent.tools.root} with {agent.client.base_url}, context {settings.context} tokens, {mode}. /help shows the commands.{log_note}")
     undone = ""
     while True:
+        if term.screen is not None:
+            term.screen.set_status(_status_line(agent))
         try:
-            with typing:
-                text = read_task("\n> ", typing)
+            if term.screen is not None:
+                text = term.screen.read_input("> ", on_idle=typing.look_text if agent.ahead.enabled else None).strip()
+            else:
+                with typing:
+                    text = read_task("\n> ", typing)
         except EOFError:
             return 0
         except KeyboardInterrupt:
             term.out("\n/quit leaves")
             continue
         word, _, rest = text.partition(" ")
+        rest = rest.strip()
         if not text:
             continue
         if word in ("/quit", "/exit"):
@@ -540,8 +911,42 @@ def converse(a: argparse.Namespace, agent: Agent, term: Terminal, log_path: Path
         if word == "/help":
             term.out(HELP)
         elif word == "/new":
+            session_log.switch_to_new()
             agent.reset()
             term.notice("new conversation")
+        elif word == "/continue":
+            if undone:
+                term.echo_user(undone.strip())
+                run_send(undone)
+                undone = ""
+            else:
+                run_continue()
+        elif word in ("/history", "/chats", "/sessions"):
+            show_all = rest.lower() == "all"
+            sessions = list_sessions(a.log_dir, None if show_all else agent.tools.root)
+            term.out(format_sessions(sessions, show_workspace=show_all))
+        elif word == "/resume":
+            target = rest or "latest"
+            found = resolve_session(a.log_dir, agent.tools.root, target)
+            if found is None:
+                term.notice(f"no saved chat matching {target!r}; use /history to list them")
+                continue
+            messages, past, _, turns, pending = load_session(found)
+            if not messages and not pending:
+                term.notice(f"chat {found.stem} is empty")
+                continue
+            session_log.switch_to_file(found)
+            agent.messages = messages
+            agent.past.clear()
+            agent.past.extend(past)
+            agent.tools.history = agent.past
+            agent.turns = turns
+            agent._counted = []
+            agent.pending_interrupted = pending
+            agent.last_end = "interrupted" if pending else "done"
+            undone = ""
+            term.notice(f"resumed {len(messages)} messages from {found.stem}")
+            term.show_replay(messages, pending)
         elif word == "/compact" and rest:
             try:
                 settings.compact_tokens, settings.compact_turns, settings.compact_auto = parse_compact(rest)
@@ -553,8 +958,11 @@ def converse(a: argparse.Namespace, agent: Agent, term: Terminal, log_path: Path
                 term.prefixes.append(rest)
             term.out("\n".join(sorted(term.commands) + [f"{p} ..." for p in term.prefixes]) or "every command asks")
         elif word == "/compact":
+            agent.stop_event.clear()
+            watch = term.screen.interrupt_watch(agent.interrupt) if term.screen is not None else nullcontext()
             try:
-                agent.compact(working=False)
+                with watch:
+                    agent.compact(working=False)
             except (ServerError, KeyboardInterrupt) as exc:
                 term.notice(str(exc) or "stopped")
         elif word == "/undo":
@@ -570,5 +978,7 @@ def converse(a: argparse.Namespace, agent: Agent, term: Terminal, log_path: Path
         elif word.startswith("/") and "/" not in word[1:]:
             term.notice("unknown command; /help lists them")
         else:
-            run(undone + text)
+            full_text = undone + text
+            term.echo_user(full_text)
+            run_send(full_text)
             undone = ""

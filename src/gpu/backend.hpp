@@ -45,6 +45,7 @@ struct Options {
     int host_head = -1;    // keep the output matrix (0.9 GB) in RAM and compute the scores of the next token there
     int half_window = -1;  // half floats for the sliding layers' history too, as for the full layers
     int host_tokens = 3;   // most tokens per expert for which the CPU computes it; for more, it is copied to the card
+    int host_share = -1;   // passes of many tokens: percent of the CPU time beside the card's experts to fill with experts; -1: 100 or 0 by card
     bool pin_experts = false; // keep all experts in page-locked RAM (14.6 GB): copies to the card then skip one step
 };
 
@@ -57,9 +58,21 @@ struct HostJob {
     const float* const* x;
     float* const* out;
 };
-struct Host { // what the CPU side provides; the last two may be empty
+// One expert for many tokens on the CPU. x: [., 2304], entries: token * 8 + rank, out: BF16 [tokens, 2304].
+struct HostBatch {
+    bool nvfp4;
+    const uint8_t *w13, *w13_scales, *w2, *w2_scales;
+    float w13_global, w2_global;
+    int tokens;
+    const int* entries;
+    const float* x;
+    uint16_t* out;
+};
+struct Host { // what the CPU side provides; all but the first may be empty
     std::function<void(int, const std::function<void(int, int)>&)> parallel; // runs fn(begin, end) over [0, n) on the thread pool
     std::function<void(const HostJob*, int)> experts;
+    std::function<void(const HostBatch*, int)> batches; // on the thread pool: other users of the pool wait
+    int threads = 0;
     std::function<void(const float* x, int tokens, float* logits)> head;
 };
 
@@ -73,6 +86,29 @@ struct Stats {
 };
 
 constexpr int MAX_DRAFT = 8; // tokens of a pass that can be taken back
+
+struct MtpLayerDesc {
+    bool is_local = false;
+    const void *dflare_norm = nullptr, *input_norm = nullptr, *post_attn_norm = nullptr;
+    const void *q_norm = nullptr, *k_norm = nullptr, *k_norm_ctx = nullptr;
+    const void *q_proj = nullptr, *k_proj = nullptr, *v_proj = nullptr;
+    const void *k_proj_ctx = nullptr, *v_proj_ctx = nullptr, *o_proj = nullptr;
+    const void *gate_proj = nullptr, *up_proj = nullptr, *down_proj = nullptr;
+};
+
+struct MtpDesc {
+    std::array<MtpLayerDesc, 3> layers;
+    std::array<std::array<float, 4>, 4> fuse_alpha{};
+    const float* mask_embed = nullptr;        // [2304]
+    const void* norm = nullptr;               // BF16 [2304]
+    const void* markov_dflare_norm = nullptr; // BF16 [2304]
+    const void* rnn_proj_state = nullptr;     // BF16 [768, 512]
+    const void* rnn_proj_ctx = nullptr;       // BF16 [768, 4608]
+    const float* rnn_proj_bias = nullptr;     // F32 [768]
+    const void* fold_weight = nullptr;        // BF16 [200058, 256]
+    const float* fold_bias = nullptr;         // F32 [200058]
+    const uint16_t* markov_w1 = nullptr;      // host BF16 [201024, 256]
+};
 
 class Backend {
 public:
@@ -93,6 +129,12 @@ public:
     virtual void copy_slot(bool to_host, int slot, int len, float* k, float* v, int ring, std::vector<KvPage>& pages,
                            float* k_hist, float* v_hist, float* attn_hist, float* mlp_hist) = 0;
     virtual Stats stats() const = 0;
+    // Optional GPU MTP drafter (returns false when disabled or when VRAM is insufficient).
+    virtual bool attach_mtp(const MtpDesc&) { return false; }
+    virtual bool has_mtp() const { return false; }
+    virtual void mtp_reset() {}
+    virtual void mtp_commit(int /*start_pos*/, int /*count*/) {}
+    virtual void mtp_draft(const float* /*anchor_emb*/, int /*anchor_tok*/, int /*anchor_pos*/, int /*k_spec*/, int* /*out_ids*/) {}
 };
 
 } // namespace inkling::gpu
